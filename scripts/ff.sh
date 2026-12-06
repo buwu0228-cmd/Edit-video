@@ -47,7 +47,7 @@ ensure() {
   fi
 }
 
-tool() { local t="$1"; shift; [ -f "$TOOLS/$t.py" ] || die "沒有這個工具：$t（用 ff.sh list 查看）"; python3 "$TOOLS/$t.py" "$@"; }
+tool() { local t="$1"; shift; [ -f "$TOOLS/$t.py" ] || die "沒有這個工具：${t}（用 ff.sh list 查看）"; python3 "$TOOLS/$t.py" "$@"; }
 
 # 平台名稱 → export.py preset 與 check.py platform
 preset_for() {

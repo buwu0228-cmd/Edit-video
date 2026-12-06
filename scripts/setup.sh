@@ -97,7 +97,7 @@ install_python() {
   info "pip install -r requirements.txt"
   "$VENV/bin/python" -m pip install -q -r requirements.txt || warn "Python 套件安裝失敗"
   if [ -n "$prefetch" ]; then
-    info "預先下載 faster-whisper 模型 $prefetch（從 Hugging Face）"
+    info "預先下載 faster-whisper 模型 ${prefetch}（從 Hugging Face）"
     "$VENV/bin/python" -c "from faster_whisper import WhisperModel; WhisperModel('$prefetch', device='cpu', compute_type='int8')" \
       && info "模型已下載" || warn "模型下載失敗，第一次產生字幕時會再自動下載"
   fi
@@ -137,7 +137,7 @@ install_whispercpp() {
   if [ -f "models/$model" ]; then
     info "模型已存在：models/$model"
   else
-    info "下載 models/$model（從 Hugging Face）"
+    info "下載 models/${model}（從 Hugging Face）"
     curl -fL --progress-bar -o "models/$model.part" \
       "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$model" \
       && mv "models/$model.part" "models/$model" && info "已下載" \
@@ -161,7 +161,7 @@ check() {
     v="$(ffmpeg -version | head -1 | awk '{print $3}')"
     cfg="$(ffmpeg -hide_banner -buildconf 2>/dev/null)"
     miss=""; grep -q libass <<<"$cfg" || miss+=" libass"; grep -q libx264 <<<"$cfg" || miss+=" libx264"
-    [ -z "$miss" ] && row ok ffmpeg "$v" || row bad ffmpeg "$v，缺少$miss（字幕或編碼會失敗）"
+    [ -z "$miss" ] && row ok ffmpeg "$v" || row bad ffmpeg "${v}，缺少${miss}（字幕或編碼會失敗）"
   else row bad ffmpeg "未安裝（所有功能都需要）"; fi
 
   py_ok && row ok Python "$(python3 --version | awk '{print $2}')" || row bad Python "需要 3.10 以上"
@@ -182,7 +182,7 @@ check() {
     if grep -qi "noto sans cjk" <<<"$fams"; then
       row ok "CJK font" "Noto Sans CJK"
     elif f="$(grep -i -m1 -E "wenquanyi|source han|droid sans fallback|ar pl" <<<"$fams" | cut -d, -f1)" && [ -n "$f" ]; then
-      row ok "CJK font" "$f（建議安裝 Noto Sans CJK，或用 FONT=\"$f\" 燒錄字幕）"
+      row ok "CJK font" "${f}（建議安裝 Noto Sans CJK，或用 FONT=\"$f\" 燒錄字幕）"
     else
       row bad "CJK font" "沒有合適的繁體中文字型（燒錄字幕會變成方塊或很難看）"
     fi

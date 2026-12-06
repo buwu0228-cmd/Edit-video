@@ -94,7 +94,7 @@ case "$cmd" in
       mp4) ext=mp4 ;;
       fcpxml) ext=fcpxml ;;
       xmeml) ext=xml ;;
-      *) die "不支援的格式：$format（可用 mp4、fcpxml、xmeml）" ;;
+      *) die "不支援的格式：${format}（可用 mp4、fcpxml、xmeml）" ;;
     esac
     [ -z "$vertical" ] || [ "$format" = mp4 ] || die "轉直式之後只能匯出 mp4"
     if [ $((captions + retakes)) -gt 0 ] && [ -z "${MAKEMYCLIP_WHISPER_MODEL:-}" ]; then
@@ -109,7 +109,7 @@ case "$cmd" in
     id="$(clip timeline add-media "$(cd "$(dirname "$in")" && pwd)/$(basename "$in")" | json_get clipId)"
 
     if [ $((captions + retakes)) -gt 0 ]; then
-      echo "▶ 聽寫（whisper.cpp，語言：$language）" >&2
+      echo "▶ 聽寫（whisper.cpp，語言：${language}）" >&2
       clip timeline transcribe "$id" --language "$language" >/dev/null
     fi
     if [ "$retakes" -eq 1 ]; then
@@ -121,7 +121,7 @@ case "$cmd" in
       sens=(); [ -n "$sensitivity" ] && sens=(--sensitivity "$sensitivity")
       for c in $(media_clips); do
         removed="$(clip timeline silence "$c" ${sens[@]+"${sens[@]}"} | json_get 'removedSec ?? 0')"
-        echo "  $c：剪掉 ${removed} 秒" >&2
+        echo "  ${c}：剪掉 ${removed} 秒" >&2
       done
     fi
     if [ "$captions" -eq 1 ]; then

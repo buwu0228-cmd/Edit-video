@@ -203,5 +203,5 @@ for g in "${groups[@]}"; do
 done
 
 echo
-echo "通過 $pass，失敗 $fail"
+echo "通過 ${pass}，失敗 $fail"
 if [ "$fail" -gt 0 ]; then printf '  - %s\n' "${failed[@]}"; exit 1; fi
