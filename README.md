@@ -1,6 +1,6 @@
 # Edit-video
 
-用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音，以及用 HyperFrames 製作片頭、人名條、片尾等動態設計。
+用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音，用 HyperFrames 製作片頭、人名條、片尾等動態設計，以及用 MakeMyClip Editor 以時間軸方式整理口說影片。
 
 ## 專案結構
 
@@ -18,7 +18,8 @@ edit-video/
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
-│   └── motion.sh       # HyperFrames 片頭／人名條／片尾
+│   ├── motion.sh       # HyperFrames 片頭／人名條／片尾
+│   └── clip.sh         # MakeMyClip Editor 一鍵整理口說影片
 ├── motion/             # HyperFrames 專案
 │   ├── index.html          # 預覽用（依序播放三個模板）
 │   ├── compositions/       # intro / lower-third / end-card 模板
@@ -33,6 +34,7 @@ edit-video/
 - ffmpeg（建議 4.4 以上，需含 libx264、libass）
 - 燒錄中文字幕需安裝中文字型，例如 Noto Sans CJK TC
 - 動態設計需 Node.js 22.19 以上與 Chrome（第一次渲染時 HyperFrames 會自動處理）
+- MakeMyClip Editor 需 Node.js 24 以上（版本不夠時腳本會透過 npx 暫時使用 Node 24）
 - 自動字幕與剪靜音需 Python 3.9 以上，並安裝 `requirements.txt` 中的套件（Auto-Editor 也可用 `brew install auto-editor` 安裝）
 
 安裝方式：
@@ -144,6 +146,56 @@ scripts/motion.sh end-card
 scripts/motion.sh bookend output/a_cut_sub_overlay.mp4 --intro output/intro.mp4 --end output/end-card.mp4   # 4. 片頭片尾
 ```
 
+### 整理口說影片（MakeMyClip Editor）
+
+[MakeMyClip Editor](https://github.com/MakeMyClip/editor) 是一套在本機執行的非破壞式時間軸剪輯器：每一步都可以復原，也能在瀏覽器裡開啟時間軸手動接手。`scripts/clip.sh clean` 把常用步驟串成一個指令：
+
+```bash
+scripts/clip.sh clean input/talk.mp4                                        # 剪靜音 → output/talk_clean.mp4
+scripts/clip.sh clean input/talk.mp4 --vertical --loudness -14              # 轉 9:16 直式、音量標準化（短影音）
+scripts/clip.sh clean input/talk.mp4 --captions --retakes --vertical --loudness -14   # 再加字幕、剪重複句
+scripts/clip.sh clean input/talk.mp4 --format fcpxml                        # 匯出 Final Cut Pro／DaVinci Resolve 專案
+scripts/clip.sh clean input/talk.mp4 --format xmeml                         # 匯出 Premiere Pro 專案
+```
+
+| 選項 | 說明 | 預設 |
+| --- | --- | --- |
+| `--captions` | 燒錄字幕（需 whisper.cpp） | 不加 |
+| `--retakes` | 同一句講了兩次時，剪掉前一次（需 whisper.cpp） | 不剪 |
+| `--language` | 語音語言，`auto` 為自動偵測 | `zh` |
+| `--sensitivity` | 剪靜音敏感度 0～1，越高剪越多 | `0.5` |
+| `--no-silence` | 不剪靜音 | |
+| `--vertical [比例]` | 轉直式，可指定 `9:16`、`1:1`、`4:5`；之後只能匯出 mp4 | `9:16` |
+| `--x` | 轉直式時的取景位置，0 左～1 右 | 置中 |
+| `--loudness` | 音量標準化 LUFS：`-14` 短影音／YouTube、`-16` Podcast | 不調整 |
+| `--format` | `mp4`、`fcpxml`、`xmeml` | `mp4` |
+| `-o` | 輸出路徑 | `output/<檔名>_clean.<副檔名>` |
+
+整理完之後可以繼續微調，時間軸存在專案的 `.makemyclip/` 資料夾：
+
+```bash
+scripts/clip.sh ui                                 # 開啟瀏覽器時間軸編輯器（http://127.0.0.1:5573）
+scripts/clip.sh timeline show                      # 查看時間軸
+scripts/clip.sh timeline undo                      # 復原上一步
+scripts/clip.sh timeline export output/final.mp4   # 重新匯出
+scripts/clip.sh doctor                             # 檢查 FFmpeg、字型、whisper.cpp 設定
+```
+
+其他 `clip` 指令都可以透過 `scripts/clip.sh` 執行，完整說明見 `scripts/clip.sh timeline --help`。
+
+**字幕與剪重複句的設定**：MakeMyClip 使用 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)（和上面 `transcribe.py` 用的 faster-whisper 是不同套件），模型要自己下載：
+
+```bash
+brew install whisper-cpp     # macOS；其他系統見 whisper.cpp 說明
+```
+
+```bash
+# 從 huggingface.co/ggerganov/whisper.cpp 下載多語言模型（中文請用不帶 .en 的版本，例如 ggml-small.bin）
+export MAKEMYCLIP_WHISPER_MODEL=/path/to/ggml-small.bin
+```
+
+燒錄中文字幕需要系統有中文字型（例如 `sudo apt install fonts-noto-cjk`），或用 `MAKEMYCLIP_FALLBACK_FONT` 指定 .ttf／.otf／.ttc 字型檔。
+
 ### 燒錄字幕
 
 ```bash
@@ -226,6 +278,8 @@ npx skills add heygen-com/hyperframes
 ```
 
 ### 4. MakeMyClip Editor
+
+本專案已用 `scripts/clip.sh` 包裝常用流程。安裝 skill 後，可以直接用對話請 AI 助理剪片（例如「剪掉 talk.mp4 的停頓和重複句，加字幕，匯出 DaVinci Resolve 專案」）：
 
 ```bash
 npx skills add MakeMyClip/editor

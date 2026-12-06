@@ -24,3 +24,6 @@ Thumbs.db
 node_modules/
 motion/renders/
 motion/.hyperframes/
+
+# MakeMyClip 工作資料夾（時間軸、工作檔）
+.makemyclip/
