@@ -169,6 +169,23 @@ scan_list=("$in")
 [ -z "$sfx_intro" ] || scan_list+=("$sfx_intro")
 "$PY" "$DIR/scan.py" "${scan_list[@]}" >&2 || die "檔案沒有通過掃毒，停止處理（詳見上方訊息）"
 
+# 聲音時間軸檢查：拼接過的影片（手機分段錄影、OBS 分段、重新匯出）聲音樣本可能比時間軸多，
+# 播放沒問題，但剪靜音會依樣本數分析，越後面剪的位置越偏（會剪到句子開頭）。差超過 0.2 秒就先對齊。
+audio_drift() { # 影片 → 樣本長度與時間軸的差（秒），無法判斷時輸出 0
+  ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,nb_frames,duration \
+    -of default=nw=1 "$1" 2>/dev/null | awk -F= '{v[$1]=$2} END{
+      if (v["codec_name"]!="aac" || v["nb_frames"]+0==0 || v["sample_rate"]+0==0 || v["duration"]+0==0) {print 0; exit}
+      printf "%.3f", v["nb_frames"]*1024/v["sample_rate"] - v["duration"]}'
+}
+drift="$(audio_drift "$cur")"
+if awk -v d="$drift" 'BEGIN{exit !(d > 0.2 || d < -0.2)}'; then
+  echo "聲音時間軸差 ${drift} 秒（影片可能是拼接的），先對齊再處理…" >&2
+  ffmpeg -hide_banner -y -i "$cur" -map 0:v:0 -map 0:a:0 -c:v copy \
+    -af "aresample=async=1:min_hard_comp=0.01:first_pts=0" -c:a aac -b:a 192k -movflags +faststart "$work/00_audiofix.mp4" 2>&1 | progress
+  [ -f "$work/00_audiofix.mp4" ] || die "聲音對齊失敗"
+  cur="$work/00_audiofix.mp4"
+fi
+
 # 1. 降噪（放在聽寫之前，辨識會更準）
 if [ -n "$denoise" ]; then
   step "1. 降噪（${denoise}）"
@@ -282,7 +299,7 @@ fi
 
 # 成品（輸入本身不動，其餘中間檔：重跑時需要的 00_*、01_cut 留著）
 case "$cur" in
-  "$in"|"$work/00_denoise.mp4"|"$work/00_slides.mp4"|"$work/01_cut.mp4") cp "$cur" "$outdir/final.mp4" ;;
+  "$in"|"$work/00_audiofix.mp4"|"$work/00_denoise.mp4"|"$work/00_slides.mp4"|"$work/01_cut.mp4") copy_in "$cur" "$outdir/final.mp4" ;;
   *) mv "$cur" "$outdir/final.mp4" ;;
 esac
 rm -f "$work/02_sub.mp4" "$work/03_name.mp4" "$work/04_bookend.mp4"
@@ -305,6 +322,11 @@ if [ "$deliver" -eq 1 ]; then
       plats+=("$p")
     fi
   done
+  # ffmpeg-skill 預設每次 ffmpeg 最多 30 分鐘；長片的平台輸出（約 0.3～0.5 倍速）會超過，依長度放寬
+  if [ -z "${FFMPEG_SKILL_TIMEOUT:-}" ]; then
+    FFMPEG_SKILL_TIMEOUT="$(awk -v d="$final_dur" 'BEGIN{t=d*2+900; if(t<1800)t=1800; printf "%d", t}')"
+    export FFMPEG_SKILL_TIMEOUT
+  fi
   if [ ${#plats[@]} -gt 0 ]; then
     "$DIR/ff.sh" deliver "$outdir/final.mp4" "${plats[@]}" "${fitopts[@]}" -d "$outdir" || status=$?
   fi

@@ -540,6 +540,23 @@ t_pipeline_platform_limit() { # 超過平台長度上限的略過，不算失敗
   expect_contains "$T/log6.txt" "略過 reels"
   [ ! -e "$T/pipe6/final_reels.mp4" ] || fail_with "不應該輸出 Reels"
 }
+t_pipeline_audio_drift() { # 拼接的影片：聲音樣本比時間軸多，剪靜音不能越剪越偏
+  local d="$T/drift" i
+  mkdir -p "$d"; : > "$d/list.txt"
+  for i in $(seq 0 19); do  # 20 段，每段 2.5 秒聲音＋1.5 秒靜音
+    ffmpeg -v error -y -f lavfi -i color=c=gray:s=320x180:r=30:d=4 \
+      -f lavfi -i "aevalsrc='0.3*sin(2*PI*440*t)*lt(t,2.5)':s=48000:d=4" -c:v libx264 -preset ultrafast -c:a aac -shortest "$d/b$i.mp4"
+    echo "file 'b$i.mp4'" >> "$d/list.txt"
+  done
+  ffmpeg -v error -y -f concat -i "$d/list.txt" -c copy "$d/cat.mp4"
+  scripts/pipeline.sh "$d/cat.mp4" -o "$d/out" --no-subs --no-deliver 2>"$d/log.txt" || { tail -5 "$d/log.txt"; return 1; }
+  expect_contains "$d/log.txt" "聲音時間軸差"
+  # 每段應該剩 2.5 秒聲音＋0.4 秒停頓（前後各留 0.2 秒）：最後幾個停頓也要是 0.4 秒左右
+  ffmpeg -hide_banner -i "$d/out/final.mp4" -af silencedetect=n=-40dB:d=0.2 -f null - 2>&1 \
+    | grep -oE "silence_duration: [0-9.]+" | cut -d' ' -f2 > "$d/pauses.txt"
+  expect_near "$(tail -2 "$d/pauses.txt" | head -1)" 0.4 0.12 "後段的停頓（沒修正時約 0.9 秒）"
+  expect_near "$(dur "$d/out/final.mp4")" 58 1.0 "剪完的長度（20 × 2.9 秒）"
+}
 t_pipeline_srt() {
   sed 's/歡迎收看/校對過的/' "$T/pipe/subtitles.srt" > "$T/fixed.srt"
   scripts/pipeline.sh "$T/noisy.mp4" -o "$T/pipe2" --denoise --srt "$T/fixed.srt" --no-deliver
@@ -570,7 +587,8 @@ for g in "${groups[@]}"; do
     pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 降噪＋校對過的字幕" t_pipeline_srt
               run "pipeline.sh 簡報" t_pipeline_slides; run "pipeline.sh 簡報自動換頁" t_pipeline_slides_auto
               run "srt_remap.py 字幕時間換算" t_srt_remap; run "pipeline.sh 校對講稿後改剪輯" t_pipeline_transcript
-              run "pipeline.sh 超過平台長度上限" t_pipeline_platform_limit ;;
+              run "pipeline.sh 超過平台長度上限" t_pipeline_platform_limit
+              run "pipeline.sh 拼接影片的聲音時間軸對齊" t_pipeline_audio_drift ;;
     security) run "scan.sh 掃毒、快取、分段掃描、擋下有毒的輸入" t_scan; run "sfx.py 音效驗證（授權、路徑、炸彈、病毒、偽裝）" t_sfx_verify
               run "sfx.py Freesound 只收 CC0、金鑰不外送" t_sfx_freesound_mock; run "金鑰只存本機、不進版控" t_secrets
               run "本機 PostgreSQL（不開網路連接埠）" t_db; run "pipeline.sh 換頁音效" t_pipeline_sfx ;;

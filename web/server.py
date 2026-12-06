@@ -207,6 +207,9 @@ class Job:
     def input_for(self, step: int) -> Path:
         """從第 step 步重跑時的輸入：前面最後一個有執行的步驟的中間檔。"""
         src = ROOT / self.d["video"]
+        fixed = self.outdir / "work" / "00_audiofix.mp4"   # 聲音時間軸已對齊的版本（拼接過的影片才有）
+        if fixed.exists():
+            src = fixed
         en = self.enabled()
         for s in range(step - 1, 0, -1):
             if s in WORK_FILES and en[s - 1]:
@@ -214,8 +217,21 @@ class Job:
                 return f if f.exists() else src
         return src
 
+    def resume_step(self, step: int) -> int:
+        """實際能從哪一步開始：第 5～7 步沒有中間檔，要從第 5 步重跑；第 8 步用 final.mp4。"""
+        if 5 < step <= 7:
+            return 5
+        if step == 8 and not (self.outdir / "final.mp4").exists():
+            return 5
+        return step
+
     def command(self, start: int) -> list:
         o, en, out = self.d["options"], self.enabled(), self.outdir
+        if start == 8:  # 只重做平台輸出：直接用成品
+            cmd = [str(ROOT / "scripts" / "pipeline.sh"), str(out / "final.mp4"), "-o", str(out), "--no-cut", "--no-subs"]
+            if en[7]:
+                cmd += ["--platforms", ",".join(o["platforms"])] + (["--blur"] if o.get("blur") else [])
+            return cmd
         cmd = [str(ROOT / "scripts" / "pipeline.sh"), str(self.input_for(start)), "-o", str(out)]
         if en[0] and start <= 1:
             cmd += ["--denoise", o["denoise"]]
@@ -277,13 +293,14 @@ class Job:
             busy = [j for j in JOBS.values() if j is not self and j.d.get("status") == "running"]
             if busy:
                 raise ValueError(f"「{busy[0].d['name']}」還在處理中，一次只處理一個工作，請等它完成")
+            step = self.resume_step(step)
             en = self.enabled()
             prev = self.d.get("steps") or ["todo"] * 8
             steps = []
             for i in range(8):
                 if not en[i]:
                     steps.append("off")
-                elif i + 1 < step and (prev[i] in ("done", "reused")
+                elif i + 1 < step and (prev[i] in ("done", "reused") or step == 8
                                        or (i + 1 in WORK_FILES and (self.outdir / "work" / WORK_FILES[i + 1]).exists())):
                     steps.append("reused")
                 else:
@@ -364,7 +381,7 @@ class Job:
                     self._progress(line)
                     if "time=" in line or "~" in line:
                         continue  # 進度行不放進紀錄
-                if line.startswith("略過 "):
+                if line.startswith("略過 ") or (self.d.get("current") == 8 and re.match(r"\s*error:", line)):
                     self.d.setdefault("warnings", []).append(line)
                 self.log.append(line)
                 del self.log[:-600]
@@ -375,7 +392,8 @@ class Job:
         self.d["progress"] = None
         if code != 0 and not self.d.get("cancel") and self.d.get("current") == 8 and (self.outdir / "final.mp4").exists():
             # 成品已完成，只是平台規格檢查有項目沒通過
-            self.d.setdefault("warnings", []).append("平台輸出或規格檢查有項目沒通過，詳見處理紀錄")
+            if not any("error:" in w for w in self.d.get("warnings", [])):
+                self.d.setdefault("warnings", []).append("平台輸出或規格檢查有項目沒通過，詳見處理紀錄")
             code = 0
         if code == 0:
             self.d["steps"] = ["done" if s in ("run", "todo") else s for s in st]
