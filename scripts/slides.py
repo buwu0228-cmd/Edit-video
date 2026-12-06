@@ -21,6 +21,7 @@
 """
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -214,7 +215,8 @@ def main() -> int:
         cmd += ["-filter_complex", ";".join(chains), "-map", "[out]"]
         if info["audio"]:
             cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"]
-        cmd += ["-c:v", "libx264", "-crf", "20", "-preset", "medium", "-movflags", "+faststart",
+        crf, preset = os.environ.get("ENC_CRF", "20"), os.environ.get("ENC_PRESET", "medium")
+        cmd += ["-c:v", "libx264", "-crf", crf, "-preset", preset, "-movflags", "+faststart",
                 "-t", f"{info['duration']:.4f}", str(out)]
         print("合成中…", file=sys.stderr)
         if subprocess.run(cmd).returncode != 0:

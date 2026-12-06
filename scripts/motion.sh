@@ -99,7 +99,7 @@ case "$cmd" in
     # 疊加層縮放到影片寬度並貼齊底部，從第 --at 秒開始出現
     ffmpeg -y -i "$video" -itsoffset "$at" -i "$ov" -filter_complex \
       "[1:v][0:v]scale2ref=w=main_w:h=main_w*9/16[ov][base];[base][ov]overlay=x=0:y=main_h-overlay_h:eof_action=pass:format=auto,format=yuv420p" \
-      -c:v libx264 -crf 20 -preset medium -c:a copy "$out"
+      -c:v libx264 -crf "${ENC_CRF:-20}" -preset "${ENC_PRESET:-medium}" -c:a copy "$out"
     echo "已輸出：$out"
     ;;
 
@@ -134,7 +134,7 @@ case "$cmd" in
     done
     filters+="$(printf '%s' "${parts[@]}")concat=n=${n}:v=1:a=1[v][a]"
     ffmpeg -y "${inputs[@]}" -filter_complex "$filters" -map "[v]" -map "[a]" \
-      -c:v libx264 -crf 20 -preset medium -c:a aac -b:a 192k "$out"
+      -c:v libx264 -crf "${ENC_CRF:-20}" -preset "${ENC_PRESET:-medium}" -c:a aac -b:a 192k "$out"
     echo "已輸出：$out"
     ;;
 

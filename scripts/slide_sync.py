@@ -84,7 +84,7 @@ def parse_srt(path: Path) -> list:
                 g = [int(x) for x in m.groups()]
                 a = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000
                 b = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
-                text = "".join(lines[i + 1:])
+                text = " ".join(lines[i + 1:])
                 if text.strip():
                     segs.append((a, b, text))
                 break

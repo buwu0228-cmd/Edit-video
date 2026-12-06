@@ -2,7 +2,7 @@
 # 端對端測試：用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出
 #
 # 用法：tests/run.sh [群組…]
-#   群組：basic denoise slides subtitles silence motion ff clip pipeline（不指定則全部執行）
+#   群組：basic denoise slides subtitles silence motion ff clip pipeline web（不指定則全部執行）
 #   例：tests/run.sh basic subtitles
 #
 # 需要先執行 scripts/setup.sh。字幕測試使用 tests/mock 的假 Whisper，不會下載模型。
@@ -184,6 +184,51 @@ t_slides_errors() {
   expect_contains "$T/err.txt" "必須比上一行晚"
 }
 
+# ── web：網頁介面（後端 API） ──
+t_web() {
+  local port=$(( 20000 + RANDOM % 20000 )) B id st
+  B="http://127.0.0.1:$port"
+  FAKE_WHISPER_SEGMENTS=tests/fixtures/lecture-segments.json .venv/bin/python web/server.py --port "$port" >"$T/web.log" 2>&1 &
+  local pid=$!
+  trap 'kill $pid 2>/dev/null' RETURN
+  for _ in $(seq 50); do curl -sf "$B/api/info" >/dev/null && break; sleep 0.2; done
+  curl -sf "$B/" | grep -q "一鍵剪片" || fail_with "首頁打不開" || return 1
+  jq_() { python3 -c "import json,sys;d=json.load(sys.stdin);print($1)"; }
+  local v p
+  v="$(curl -s -T "$T/gray.mp4" "$B/api/upload?name=web-test.mp4" | jq_ 'd["path"]')"
+  p="$(curl -s -T tests/fixtures/slides-zh.pdf "$B/api/upload?name=%E7%B0%A1%E5%A0%B1.pdf" | jq_ 'd["path"]')"
+  expect_contains <(curl -s -T tests/make_pdf.py "$B/api/upload?name=x.py") "只能上傳"
+  id="$(curl -s -X POST "$B/api/jobs" -d "{\"video\":\"$v\",\"pdf\":\"$p\",\"options\":{\"denoise\":null,\"cut\":false,\"platforms\":[]}}" | jq_ 'd["id"]')"
+  wait_job() { for _ in $(seq 120); do st="$(curl -s "$B/api/jobs/$id" | jq_ 'd["status"]')"; [ "$st" = running ] || break; sleep 1; done; }
+  wait_job
+  expect_eq "$st" "done" "第一次處理"
+  expect_cues <(curl -s "$B/api/jobs/$id/slides" | python3 -c '
+import json,sys
+for r in json.load(sys.stdin)["rows"]: print("%d:%04.1f %s" % (r["time"] // 60, r["time"] % 60, r["page"]))') "1@0.0 2@3.0 3@6.0 4@8.9"
+  expect_eq "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/jobs/$id/page/2.png")" 200
+  expect_eq "$(curl -s -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-99' "$B/api/jobs/$id/files/final.mp4")" 206
+  expect_eq "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/jobs/$id/files/..%2F..%2Fweb.log")" 403
+  # 校對講稿 → 從第 5 步重跑：不重新聽寫
+  curl -s "$B/api/jobs/$id/subs" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); d["cues"][0]["text"]="網頁校對"; print(json.dumps(d))' > "$T/cues.json"
+  curl -s -X PUT "$B/api/jobs/$id/subs" --data-binary @"$T/cues.json" >/dev/null
+  curl -s -X POST "$B/api/jobs/$id/rerun" -d '{"from":5}' >/dev/null
+  wait_job
+  expect_eq "$st" "done" "改字幕後重跑"
+  expect_contains "output/web/$id/subtitles.srt" "網頁校對"
+  curl -s "$B/api/jobs/$id" | jq_ '" ".join(d["steps"])' > "$T/steps.txt"
+  expect_contains "$T/steps.txt" "reused reused reused"
+  # 修改換頁 → 從第 3 步重跑
+  curl -s -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":0,"page":"1"},{"time":5,"page":"3"}]}' >/dev/null
+  curl -s -X POST "$B/api/jobs/$id/rerun" -d '{"from":3}' >/dev/null
+  wait_job
+  expect_eq "$st" "done" "改換頁後重跑"
+  expect_contains "output/web/$id/slide-times.txt" "0:05.0   3"
+  expect_contains <(curl -s -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":1,"page":"9"}]}') "第 9 頁不存在"
+  rm -rf "output/web/${id:?}" "${ROOT:?}/${v:?}" "${ROOT:?}/${p:?}"
+}
+
 # ── subtitles：Whisper 字幕（假模型） ──
 t_transcribe() {
   .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/t.srt" --max-chars 18
@@ -290,6 +335,31 @@ t_pipeline_slides_auto() {
   expect_cues "$T/pipe4/slide-times.txt" "1@0.0 2@3.0 3@6.0 4@8.9"
   expect_near "$(dur "$T/pipe4/final.mp4")" 12 0.1
 }
+t_srt_remap() { # 剪掉 2～3 秒、5～6 秒（timebase 10）
+  printf '{"version":"1","source":"x","timebase":"10/1","chunks":[[0,20,1.0],[20,30,99999.0],[30,50,1.0],[50,60,99999.0],[60,90,1.0]]}' > "$T/cut.json"
+  printf '1\n00:00:01,000 --> 00:00:01,800\n第一句\n\n2\n00:00:02,200 --> 00:00:02,800\n整句被剪掉\n\n3\n00:00:03,500 --> 00:00:05,500\n跨過剪掉的地方\n\n4\n00:00:07,000 --> 00:00:08,000\n最後一句\n' > "$T/orig.srt"
+  .venv/bin/python scripts/srt_remap.py "$T/orig.srt" "$T/cut.json" -o "$T/remap.srt" 2>"$T/err.txt"
+  expect_contains "$T/remap.srt" "00:00:01,000 --> 00:00:01,800"
+  expect_contains "$T/remap.srt" "00:00:02,500 --> 00:00:04,000"   # 3.5→2.5，5.5 落在剪掉處→4.0
+  expect_contains "$T/remap.srt" "00:00:05,000 --> 00:00:06,000"   # 7→5、8→6
+  if grep -q "整句被剪掉" "$T/remap.srt"; then fail_with "整句在靜音裡應該略過"; fi
+  expect_contains "$T/err.txt" "1 句整段落在剪掉的靜音裡"
+}
+t_pipeline_transcript() { # 校對講稿後改剪輯門檻：不重新聽寫，校對保留，時間重新換算
+  sed 's/歡迎收看/校對過的/' "$T/pipe/transcript.srt" > "$T/fixed_tr.srt"
+  scripts/pipeline.sh "$T/a.mp4" -o "$T/pipe5" --transcript "$T/fixed_tr.srt" --margin 0.5s --no-deliver 2>"$T/log5.txt"
+  if grep -q "聽寫（Whisper）" "$T/log5.txt"; then fail_with "有講稿時不應該重新聽寫"; fi
+  expect_contains "$T/pipe5/subtitles.srt" "校對過的"
+  expect_file "$T/pipe5/work/cut.json"
+  expect_near "$(dur "$T/pipe5/final.mp4")" 7 0.4 "保留 0.5 秒：3+0.5+0.5+3"
+}
+t_pipeline_platform_limit() { # 超過平台長度上限的略過，不算失敗
+  ffmpeg -v error -y -f lavfi -i color=c=gray:s=320x240:r=15:d=100 -f lavfi -i "sine=d=100" -shortest \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac "$T/long100.mp4"
+  scripts/pipeline.sh "$T/long100.mp4" -o "$T/pipe6" --no-cut --no-subs --platforms reels 2>"$T/log6.txt"
+  expect_contains "$T/log6.txt" "略過 reels"
+  [ ! -e "$T/pipe6/final_reels.mp4" ] || fail_with "不應該輸出 Reels"
+}
 t_pipeline_srt() {
   sed 's/歡迎收看/校對過的/' "$T/pipe/subtitles.srt" > "$T/fixed.srt"
   scripts/pipeline.sh "$T/noisy.mp4" -o "$T/pipe2" --denoise --srt "$T/fixed.srt" --no-deliver
@@ -299,7 +369,7 @@ t_pipeline_srt() {
 }
 
 # ── 執行 ──
-groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline)
+groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline web)
 for g in "${groups[@]}"; do
   echo; echo "[$g]"
   case "$g" in
@@ -318,7 +388,10 @@ for g in "${groups[@]}"; do
     ff) run "ff.sh probe" t_ff_probe; run "ff.sh deliver youtube＋shorts" t_ff_deliver; run "ff.sh check 偵測不合規格" t_ff_check_fail ;;
     clip) run "clip.sh clean 直式＋音量" t_clip_clean; run "clip.sh clean 匯出 FCPXML" t_clip_fcpxml ;;
     pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 降噪＋校對過的字幕" t_pipeline_srt
-              run "pipeline.sh 簡報" t_pipeline_slides; run "pipeline.sh 簡報自動換頁" t_pipeline_slides_auto ;;
+              run "pipeline.sh 簡報" t_pipeline_slides; run "pipeline.sh 簡報自動換頁" t_pipeline_slides_auto
+              run "srt_remap.py 字幕時間換算" t_srt_remap; run "pipeline.sh 校對講稿後改剪輯" t_pipeline_transcript
+              run "pipeline.sh 超過平台長度上限" t_pipeline_platform_limit ;;
+    web) run "網頁介面：上傳、處理、修改、局部重跑" t_web ;;
     *) echo "不認得的群組：$g" >&2; exit 2 ;;
   esac
 done

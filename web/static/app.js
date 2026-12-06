@@ -1,0 +1,656 @@
+"use strict";
+// 一鍵剪片網頁介面：首頁（放檔案、勾選）→ 處理流程（進度、待確認）→ 進階編輯（換頁、字幕、剪輯）
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const app = $("#app");
+const STEP_NAMES = ["去除雜音", "語音聽寫", "搭配簡報", "剪掉靜音", "字幕", "人名條", "片頭／片尾", "輸出平台"];
+const LIMITS = { shorts: 180, reels: 90, tiktok: 600, linkedin: 600, x: 140, facebook: 14400, youtube: 43200 };
+const STATE_TEXT = { done: "完成", reused: "沿用", run: "進行中", todo: "等待", off: "不執行", failed: "失敗" };
+const PLATFORMS = { youtube: "YouTube", shorts: "Shorts", reels: "Reels", tiktok: "TikTok", x: "X", linkedin: "LinkedIn", facebook: "Facebook" };
+const ICON = {
+  check: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>',
+  arrow: '<svg class="arrow" viewBox="0 0 22 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M0 7h18M13 2l5 5-5 5"/></svg>',
+  play: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg>',
+  pause: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>',
+  back: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg>',
+  fwd: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg>',
+  del: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
+  upload: '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#4F46E5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>',
+};
+
+function fmt(t) {
+  t = Math.max(0, t || 0);
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return `${m}:${s.toFixed(1).padStart(4, "0")}`;
+}
+function parseTime(s) {
+  s = String(s).trim();
+  if (!/^\d+(:\d+)*(\.\d+)?$/.test(s)) return NaN;
+  return s.split(":").reduce((a, p) => a * 60 + parseFloat(p), 0);
+}
+function mins(t) { return t >= 3600 ? `${Math.floor(t / 3600)} 小時 ${Math.round((t % 3600) / 60)} 分` : t >= 60 ? `${Math.round(t / 60)} 分鐘` : t >= 10 ? `${Math.round(t)} 秒` : `${t.toFixed(1)} 秒`; }
+function size(n) { return n > 1e9 ? (n / 1e9).toFixed(1) + " GB" : n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.ceil(n / 1e3) + " KB"; }
+function toast(msg, ms = 2600) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), ms);
+}
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts,
+    body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `發生錯誤（${r.status}）`);
+  return data;
+}
+
+// ── 導覽 ──
+let lastJob = localStorage.getItem("lastJob") || "";
+let stopPolling = () => {};
+function setNav(page, jobId) {
+  if (jobId) { lastJob = jobId; localStorage.setItem("lastJob", jobId); }
+  const has = !!lastJob;
+  const map = { home: "#/", process: `#/job/${lastJob}`, edit: `#/job/${lastJob}/edit` };
+  for (const k of ["home", "process", "edit"]) {
+    const a = $(`#nav-${k}`);
+    a.href = map[k];
+    a.toggleAttribute("aria-current", k === page);
+    if (k === page) a.setAttribute("aria-current", "page");
+    a.setAttribute("aria-disabled", k !== "home" && !has ? "true" : "false");
+  }
+}
+function route() {
+  stopPolling(); stopPolling = () => {};
+  const h = location.hash || "#/";
+  let m;
+  if ((m = h.match(/^#\/job\/([^/?]+)\/edit(?:\?tab=(\w+))?/))) return editPage(decodeURIComponent(m[1]), m[2]);
+  if ((m = h.match(/^#\/job\/([^/?]+)(?:\?step=(\d))?/))) return processPage(decodeURIComponent(m[1]), m[2] ? +m[2] - 1 : null);
+  if (h.startsWith("#/jobs")) return jobsPage();
+  return homePage();
+}
+window.addEventListener("hashchange", route);
+
+// ── 1. 首頁 ──
+const TASKS = [
+  ["denoise", "去除雜音", "冷氣聲、底噪"], ["slides", "搭配簡報", "自動判斷換頁（要先放 PDF）"],
+  ["cut", "剪掉靜音", "說話前後留 0.2 秒"], ["subs", "自動字幕", "繁體中文，可校對"],
+  ["name", "人名條", "姓名與職稱"], ["bookend", "片頭與片尾", "標題、感謝收看"], ["deliver", "輸出平台", "YouTube 等平台規格"],
+];
+const home = { video: null, pdf: null, on: { denoise: true, slides: true, cut: true, subs: true, name: false, bookend: false, deliver: true } };
+
+function homePage() {
+  setNav("home");
+  $("#top-status").textContent = "";
+  const files = [home.video, home.pdf].filter(Boolean).map((f) => `
+    <div class="file"><span>${esc(f.name)}</span><span class="muted num">${f.kind === "pdf" ? f.pages + " 頁" : fmt(f.duration)}</span>
+      <button class="x" data-remove="${f.kind}" aria-label="移除 ${esc(f.name)}">✕</button></div>`).join("");
+  const count = TASKS.filter(([k]) => home.on[k] && (k !== "slides" || home.pdf)).length;
+  app.innerHTML = `
+  <section class="home"><div>
+    <div><h1>把影片丟進來，剩下交給我</h1>
+      <p class="lead">勾選要做的事，按一下就開始。每一步都可以在「處理流程」裡調整。</p></div>
+    <div class="drop" id="drop">
+      ${ICON.upload}
+      <div style="flex:1 1 260px"><div style="font-size:17px;font-weight:500">拖曳影片和簡報到這裡</div>
+        <div class="muted">MP4、MOV、MKV、WebM，也可以一起放 PDF 簡報</div></div>
+      <label class="btn">選擇檔案<input id="pick" type="file" accept="video/*,.mp4,.mov,.mkv,.webm,.pdf" multiple class="hidden"></label>
+      <div id="up" class="hidden" style="flex:1 1 100%"><div class="muted" id="up-name"></div><div class="bar"><div id="up-bar"></div></div></div>
+      ${files ? `<div class="row" style="flex:1 1 100%">${files}</div>` : ""}
+    </div>
+    <div class="grid2">${TASKS.map(([k, t, d]) => {
+      const dis = k === "slides" && !home.pdf;
+      const on = home.on[k] && !dis;
+      return `<button class="task" data-task="${k}" aria-pressed="${on}" ${dis ? "disabled" : ""}>
+        <span class="box">${on ? ICON.check : ""}</span><span><div class="t">${t}</div><div class="d">${d}</div></span></button>`;
+    }).join("")}</div>
+    ${moreOptions()}
+    <button class="btn primary big" id="start" ${home.video ? "" : "disabled"}>${home.video ? `開始處理（已選 ${count} 項）→` : "先放入影片"}</button>
+    ${home.video && home.video.duration > 1800 ? `<div class="warn" style="font-size:14px">影片長 ${mins(home.video.duration)}。處理時間大約是影片長度的 ${home.on.subs || home.on.slides ? "1～2" : "0.5～1"} 倍（聽寫和每次重新編碼最花時間），硬碟請預留約 ${size(home.video.size * 5)}。處理中可以關掉瀏覽器，回來再看進度。</div>` : ""}
+    <p class="lead" style="font-size:14px">處理在這台電腦上進行，影片不會上傳到網路。</p>
+  </div></section>`;
+
+  const drop = $("#drop");
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); uploadAll(e.dataTransfer.files); });
+  $("#pick").addEventListener("change", (e) => uploadAll(e.target.files));
+  $$("[data-remove]").forEach((b) => b.addEventListener("click", () => { home[b.dataset.remove] = null; homePage(); }));
+  $$("[data-task]").forEach((b) => b.addEventListener("click", () => { saveMore(); home.on[b.dataset.task] = !home.on[b.dataset.task]; homePage(); }));
+  $("#start").addEventListener("click", startJob);
+}
+
+const more = { denoise: "medium", threshold: "4", margin: "0.2", model: "small", language: "zh", pip_pos: "tr",
+  name: "", role: "", title: "", subtitle: "", end_card: true, headline: "", cta: "", platforms: ["youtube"], blur: true };
+function moreOptions() {
+  const sel = (id, opts, v) => `<select id="${id}">${opts.map(([a, b]) => `<option value="${a}" ${a === v ? "selected" : ""}>${b}</option>`).join("")}</select>`;
+  const show = (k) => home.on[k] ? "" : "hidden";
+  return `<details class="more" ${home.moreOpen ? "open" : ""} id="more"><summary>更多選項</summary><div class="inner">
+    <div class="grid3">
+      <label class="field ${show("denoise")}">降噪強度${sel("o-denoise", [["light", "輕度"], ["medium", "中度（建議）"], ["strong", "強"]], more.denoise)}</label>
+      <label class="field ${show("cut")}">靜音門檻（%）<input id="o-threshold" class="num" value="${esc(more.threshold)}" inputmode="decimal"></label>
+      <label class="field ${show("cut")}">說話前後保留（秒）<input id="o-margin" class="num" value="${esc(more.margin)}" inputmode="decimal"></label>
+      <label class="field ${show("subs")}">辨識模型${sel("o-model", [["tiny", "tiny（最快）"], ["base", "base"], ["small", "small（建議）"], ["medium", "medium（較準）"], ["large-v3", "large-v3（最準、最慢）"]], more.model)}</label>
+      <label class="field ${show("subs")}">語言${sel("o-language", [["zh", "中文（台灣繁體）"], ["en", "English"], ["ja", "日本語"]], more.language)}</label>
+      <label class="field ${home.pdf && home.on.slides ? "" : "hidden"}">講者位置${sel("o-pip", [["tr", "右上"], ["tl", "左上"], ["br", "右下"], ["bl", "左下"]], more.pip_pos)}</label>
+    </div>
+    <div class="grid2 ${show("name")}">
+      <label class="field">姓名<input id="o-name" value="${esc(more.name)}" placeholder="例如：林小美"></label>
+      <label class="field">職稱<input id="o-role" value="${esc(more.role)}" placeholder="例如：主持人"></label>
+    </div>
+    <div class="grid2 ${show("bookend")}">
+      <label class="field">片頭主標題（空白＝不加片頭）<input id="o-title" value="${esc(more.title)}"></label>
+      <label class="field">片頭副標題<input id="o-subtitle" value="${esc(more.subtitle)}"></label>
+      <label class="field">片尾文字<input id="o-headline" value="${esc(more.headline)}" placeholder="感謝收看"></label>
+      <label class="field">片尾提示<input id="o-cta" value="${esc(more.cta)}" placeholder="例如：記得訂閱"></label>
+    </div>
+    <div class="${show("deliver")}" style="display:flex;flex-direction:column;gap:8px">
+      <span class="field">輸出平台</span>
+      <div class="chips">${Object.entries(PLATFORMS).map(([k, v]) => {
+        const long = home.video && home.video.duration > LIMITS[k];
+        return `<label title="${long ? "影片超過這個平台的長度上限" : ""}"><input type="checkbox" name="plat" value="${k}" ${more.platforms.includes(k) && !long ? "checked" : ""} ${long ? "disabled" : ""}>${v}${long ? `<span class="muted">（上限 ${mins(LIMITS[k])}）</span>` : ""}</label>`;
+      }).join("")}</div>
+      ${home.video && home.video.duration > 600 ? `<p class="muted" style="margin:0">影片 ${mins(home.video.duration)}，Shorts、Reels、TikTok、X 有長度上限，要先剪出精華片段再輸出。</p>` : ""}
+      <label class="row" style="font-size:14px"><input type="checkbox" id="o-blur" ${more.blur ? "checked" : ""}>比例不同時用模糊背景（不勾＝加黑邊）</label>
+    </div>
+  </div></details>`;
+}
+function saveMore() {
+  const v = (id) => $("#" + id)?.value ?? "";
+  if (!$("#more")) return;
+  home.moreOpen = $("#more").open;
+  Object.assign(more, { denoise: v("o-denoise"), threshold: v("o-threshold"), margin: v("o-margin"), model: v("o-model"),
+    language: v("o-language"), pip_pos: v("o-pip") || more.pip_pos, name: v("o-name"), role: v("o-role"), title: v("o-title"),
+    subtitle: v("o-subtitle"), headline: v("o-headline"), cta: v("o-cta"),
+    platforms: $$('input[name="plat"]:checked').map((c) => c.value), blur: $("#o-blur")?.checked ?? true });
+}
+
+function uploadOne(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", "/api/upload?name=" + encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) $("#up-bar").style.width = (100 * e.loaded / e.total) + "%"; };
+    xhr.onload = () => {
+      const d = JSON.parse(xhr.responseText || "{}");
+      xhr.status < 300 ? resolve(d) : reject(new Error(d.error || "上傳失敗"));
+    };
+    xhr.onerror = () => reject(new Error("上傳失敗"));
+    xhr.send(file);
+  });
+}
+async function uploadAll(list) {
+  saveMore();
+  for (const f of list) {
+    $("#up").classList.remove("hidden");
+    $("#up-name").textContent = `上傳中：${f.name}`;
+    $("#up-bar").style.width = "0";
+    try {
+      const d = await uploadOne(f);
+      d.size = f.size;
+      home[d.kind] = d;
+      if (d.kind === "pdf") home.on.slides = true;
+    } catch (e) { toast(`${f.name}：${e.message}`, 4000); }
+  }
+  homePage();
+}
+async function startJob() {
+  saveMore();
+  const num = (s, d) => (isFinite(parseFloat(s)) ? parseFloat(s) : d);
+  const on = home.on;
+  const options = {
+    denoise: on.denoise ? more.denoise : null, slides: on.slides && !!home.pdf, pip_pos: more.pip_pos,
+    cut: on.cut, threshold: num(more.threshold, 4) + "%", margin: num(more.margin, 0.2) + "s",
+    subs: on.subs, model: more.model, language: more.language,
+    name: on.name ? more.name.trim() : "", role: more.role.trim(),
+    title: on.bookend ? more.title.trim() : "", subtitle: more.subtitle.trim(),
+    end_card: on.bookend, headline: more.headline.trim(), cta: more.cta.trim(),
+    platforms: on.deliver ? more.platforms.filter((p) => home.video.duration <= LIMITS[p]) : [], blur: more.blur,
+  };
+  if (on.name && !options.name) { home.moreOpen = true; homePage(); return toast("人名條要填姓名（在「更多選項」）"); }
+  if (on.deliver && !options.platforms.length) { home.moreOpen = true; homePage(); return toast("請至少選一個輸出平台"); }
+  $("#start").disabled = true;
+  try {
+    const job = await api("/api/jobs", { method: "POST", body: { video: home.video.path, pdf: home.pdf?.path || "", options } });
+    home.video = home.pdf = null;
+    location.hash = `#/job/${job.id}`;
+  } catch (e) { toast(e.message, 4000); $("#start").disabled = false; }
+}
+
+// ── 最近的專案 ──
+async function jobsPage() {
+  setNav("");
+  $("#top-status").textContent = "";
+  const jobs = await api("/api/jobs");
+  app.innerHTML = `<section class="process"><h1 style="margin:0">最近的專案</h1>
+    ${jobs.length ? "" : '<p class="muted">還沒有專案。<a href="#/">從首頁開始</a></p>'}
+    <div class="grid3">${jobs.map((j) => `
+      <article class="card" style="display:flex;flex-direction:column;gap:10px">
+        <div class="row" style="justify-content:space-between"><b>${esc(j.name)}</b>
+          <span class="badge ${j.status === "done" ? "done" : j.status === "running" ? "run" : j.status === "failed" ? "failed" : ""}">${{ done: "完成", running: "處理中", failed: "失敗", canceled: "已停止", new: "新" }[j.status] || j.status}</span></div>
+        <div class="muted num">${new Date((j.created || 0) * 1000).toLocaleString("zh-TW")} · ${fmt(j.duration)}</div>
+        ${j.confirms.length ? `<div class="warn" style="font-size:13px">${j.confirms.length} 處換頁待確認</div>` : ""}
+        <div class="row"><a class="btn primary" href="#/job/${encodeURIComponent(j.id)}">打開</a>
+          <button class="btn danger" data-del="${esc(j.id)}">刪除</button></div>
+      </article>`).join("")}</div></section>`;
+  $$("[data-del]").forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("刪除這個專案的所有輸出？（原始影片會保留）")) return;
+    try { await api(`/api/jobs/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" }); jobsPage(); } catch (e) { toast(e.message); }
+  }));
+}
+
+// ── 2. 處理流程 ──
+function stepNote(job, i) {
+  const o = job.options, st = job.steps?.[i];
+  if (!job.enabled[i]) return i === 2 && !job.pdf ? "沒有放簡報" : "未選擇";
+  if (st === "run" && job.progress) return `${Math.round(job.progress.frac * 100)}%` + (job.progress.eta ? ` · 約剩 ${mins(job.progress.eta)}` : "");
+  if (i === 2 && job.confirms.length) return `${job.confirms.length} 處待確認`;
+  return [
+    { light: "輕度", medium: "中度", strong: "強" }[o.denoise],
+    `${o.model} · ${o.language}`,
+    `${job.pages} 頁 · 自動換頁`,
+    `門檻 ${o.threshold}`,
+    "燒進影片",
+    o.name,
+    [o.title && "片頭", o.end_card && "片尾"].filter(Boolean).join("＋"),
+    o.platforms.map((p) => PLATFORMS[p] || p).join("、"),
+  ][i];
+}
+function stepFields(job, i) {
+  const o = job.options;
+  return [
+    [["強度", { light: "輕度", medium: "中度", strong: "強" }[o.denoise]], ["方式", "FFmpeg 頻譜降噪"], ["影像", "不重新編碼"]],
+    [["模型", o.model], ["語言", o.language], ["講稿", "原始影片時間，只聽一次"]],
+    [["簡報", `${job.pages} 頁`], ["換頁時間", job.confirms.length ? `自動判斷，${job.confirms.length} 處待確認` : "自動判斷／已修改"], ["講者位置", { tr: "右上", tl: "左上", br: "右下", bl: "左下" }[o.pip_pos]]],
+    [["靜音門檻", o.threshold], ["前後保留", o.margin], ["工具", "Auto-Editor"]],
+    [["來源", "講稿換算成剪輯後時間"], ["每行", "最多 18 字"], ["校對", "在進階編輯逐句修改"]],
+    [["姓名", o.name || "—"], ["職稱", o.role || "—"], ["出現時間", "第 2 秒"]],
+    [["片頭", o.title || "不加"], ["片尾", o.end_card ? (o.headline || "感謝收看") : "不加"], ["提示", o.cta || "—"]],
+    [["平台", o.platforms.map((p) => PLATFORMS[p] || p).join("、") || "—"], ["比例不同時", o.blur ? "模糊背景" : "加黑邊"], ["規格檢查", "輸出後自動做"]],
+  ][i];
+}
+const EDIT_TAB = { 1: "subs", 2: "slides", 3: "cut", 4: "subs" };
+const STEP_TIP = [
+  "雜音還很明顯可以改成「強」，聲音可能會有點悶。",
+  "講稿用原始影片的時間，字幕和自動換頁共用；校對一次，之後改剪輯也不會失效。",
+  "換頁信心低的地方請到進階編輯確認；改完從這一步重跑，不用重新聽寫。",
+  "可以先在進階編輯預覽會剪掉哪些地方，確定了再重新處理。",
+  "改字幕只會重新燒錄字幕和之後的步驟。",
+  "姓名與職稱在首頁的「更多選項」設定。",
+  "片頭需要主標題；片尾可以改文字與提示。",
+  "超過平台長度上限的會自動略過；完成後會檢查解析度、音量和檔案大小。",
+];
+
+async function processPage(id, pick) {
+  let job;
+  try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch (e) { app.innerHTML = `<section class="process"><div class="err">${esc(e.message)}</div><a href="#/">回首頁</a></section>`; return; }
+  setNav("process", id);
+  let sel = pick ?? (job.status === "running" ? (job.current || 1) - 1 : job.confirms.length ? 1 : 6);
+  let sig = "";
+  let logOpen = false;
+  let alive = true;
+  stopPolling = () => { alive = false; };
+
+  const render = () => {
+    $("#top-status").textContent = `${job.name} · ${{ running: `第 ${job.current || 1} 步進行中`, done: "完成", failed: "失敗", canceled: "已停止", new: "準備中" }[job.status] || ""}`;
+    const steps = job.steps || Array(8).fill("todo");
+    const running = job.status === "running";
+    const final = job.outputs.find((o) => o.name === "final.mp4");
+    const st = steps[sel];
+    app.innerHTML = `
+    <section class="process">
+      <div class="row" style="justify-content:space-between">
+        <div><h1 style="margin:0;font-size:24px">${esc(job.name)} 的處理流程</h1>
+          <p class="muted" style="margin:6px 0 0">點任何一個步驟看設定；虛線的步驟不會執行</p></div>
+        <div class="row">
+          ${running ? '<button class="btn danger" id="cancel">停止處理</button>' : `<button class="btn" id="rerun-all">全部重新處理</button>`}
+          <a class="btn primary" href="#/job/${encodeURIComponent(job.id)}/edit">進階編輯</a>
+        </div>
+      </div>
+      ${(job.warnings || []).length ? `<div class="warn">${job.warnings.map(esc).join("<br>")}</div>` : ""}
+      ${job.free_bytes < Math.max(10e9, job.work_bytes) && job.status === "running" ? `<div class="warn">硬碟只剩 ${size(job.free_bytes)}，長影片的中間檔可能放不下。</div>` : ""}
+      ${job.status === "failed" || job.status === "canceled" ? `<div class="err"><b>${job.status === "canceled" ? "已停止" : "處理失敗"}</b>：${esc(job.error)}　<span class="muted">（詳細紀錄在下方）</span></div>` : ""}
+      <ol class="flow" aria-label="流程">${STEP_NAMES.map((n, i) => `
+        <li><button class="node ${steps[i] === "off" ? "off" : ""}" data-step="${i}" aria-pressed="${i === sel}">
+          <span class="h"><span class="num">0${i + 1}</span><span class="badge ${steps[i]}">${STATE_TEXT[steps[i]]}</span></span>
+          <span class="name">${n}</span><span class="note">${esc(stepNote(job, i))}</span></button>
+          ${i < 7 ? ICON.arrow : ""}</li>`).join("")}</ol>
+      <div class="cols">
+        <div class="main" style="display:flex;flex-direction:column;gap:20px">
+          ${job.status === "done" && final ? `<section class="card result" style="display:flex;flex-direction:column;gap:12px">
+            <div class="row" style="justify-content:space-between"><h2 style="margin:0;font-size:18px">成品</h2>
+              <a class="btn primary" href="/api/jobs/${encodeURIComponent(job.id)}/files/final.mp4?download">下載 final.mp4</a></div>
+            <video controls preload="metadata" src="/api/jobs/${encodeURIComponent(job.id)}/files/final.mp4"></video></section>` : ""}
+          <section class="card detail">
+            <div class="row" style="justify-content:space-between"><h1>0${sel + 1}　${STEP_NAMES[sel]}</h1>
+              <span class="badge ${st}">${STATE_TEXT[st]}</span></div>
+            ${st === "run" ? `<div class="bar"><div style="width:${job.progress ? Math.round(job.progress.frac * 100) : 3}%"></div></div>
+              <div class="muted">${job.progress ? `${Math.round(job.progress.frac * 100)}%` + (job.progress.eta ? `，約剩 ${mins(job.progress.eta)}` : "") : "處理中…"}　已經過 ${mins(Date.now() / 1000 - job.started)}</div>` : ""}
+            ${job.enabled[sel] ? `<div class="grid3">${stepFields(job, sel).map(([k, v]) => `<div class="kv"><span class="k">${k}</span><span class="v">${esc(v)}</span></div>`).join("")}</div>` : `<p class="muted" style="margin:0">這一步沒有執行。要加上的話回首頁重新開始，或用「全部重新處理」。</p>`}
+            <p class="muted" style="margin:0;line-height:1.6">${STEP_TIP[sel]}</p>
+            <div class="row">
+              ${EDIT_TAB[sel] && job.enabled[sel] ? `<a class="btn primary" href="#/job/${encodeURIComponent(job.id)}/edit?tab=${EDIT_TAB[sel]}">在進階編輯中調整</a>` : ""}
+              ${job.enabled[sel] && !running ? `<button class="btn" id="rerun-step">從這步重新處理</button>` : ""}
+            </div>
+          </section>
+          <details class="card" id="logbox" ${logOpen ? "open" : ""}><summary style="cursor:pointer;font-weight:500;min-height:32px">處理紀錄</summary><pre class="log" id="log"></pre></details>
+        </div>
+        <aside class="side">
+          <section class="card" style="display:flex;flex-direction:column;gap:12px">
+            <h2 style="margin:0;font-size:16px">需要你確認（${job.confirms.length}）</h2>
+            ${job.confirms.length ? job.confirms.map((c) => `<a class="warn confirm" href="#/job/${encodeURIComponent(job.id)}/edit?tab=slides">
+              <b>第 ${esc(c.page)} 頁換頁時間信心低</b><span class="muted num">${fmt(c.time)} · 講者沒提到投影片上的字 → 打開編輯</span></a>`).join("") : '<p class="muted" style="margin:0">目前沒有</p>'}
+          </section>
+          <section class="card outputs"><h2 style="margin:0 0 4px;font-size:16px">輸出檔案</h2>
+            ${job.outputs.length ? job.outputs.map((o) => `<a href="/api/jobs/${encodeURIComponent(job.id)}/files/${encodeURIComponent(o.name)}?download"><span>${esc(o.name)}</span><span class="muted num">${size(o.size)}</span></a>`).join("") : '<p class="muted" style="margin:0">處理完會出現在這裡</p>'}
+          </section>
+        </aside>
+      </div>
+    </section>`;
+    $("#log").textContent = (job.log || []).join("\n");
+    $("#logbox").addEventListener("toggle", (e) => { logOpen = e.target.open; });
+    $$("[data-step]").forEach((b) => b.addEventListener("click", () => { sel = pick = +b.dataset.step; render(); }));
+    $("#cancel")?.addEventListener("click", async () => { try { await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }); } catch (e) { toast(e.message); } });
+    $("#rerun-all")?.addEventListener("click", () => rerun(job.id, 1));
+    $("#rerun-step")?.addEventListener("click", () => rerun(job.id, sel + 1));
+  };
+
+  render();
+  const sigOf = (j) => JSON.stringify([j.status, j.steps, j.confirms, j.outputs, j.warnings, j.progress && Math.round(j.progress.frac * 100)]);
+  sig = sigOf(job);
+  while (alive && job.status === "running") {
+    await new Promise((r) => setTimeout(r, 2000));
+    if (!alive) return;
+    try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch { continue; }
+    const s = sigOf(job);
+    if (s !== sig) {
+      if (job.status === "running" && pick == null) sel = (job.current || 1) - 1;
+      sig = s; render();
+      if (job.status === "done") toast("處理完成！");
+    } else {
+      const log = $("#log");
+      if (log) { const bottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 8; log.textContent = (job.log || []).join("\n"); if (bottom) log.scrollTop = log.scrollHeight; }
+    }
+  }
+}
+async function rerun(id, from, options) {
+  try {
+    await api(`/api/jobs/${encodeURIComponent(id)}/rerun`, { method: "POST", body: { from, options } });
+    if (location.hash === `#/job/${id}`) route(); else location.hash = `#/job/${id}`;
+    toast(from > 1 ? `從第 ${from} 步重新處理，前面的步驟沿用` : "全部重新處理");
+  } catch (e) { toast(e.message, 4000); }
+}
+
+// ── 3. 進階編輯 ──
+async function editPage(id, tab) {
+  let job;
+  try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch (e) { app.innerHTML = `<section class="editor"><div class="err">${esc(e.message)}</div></section>`; return; }
+  setNav("edit", id);
+  $("#top-status").textContent = job.name;
+  const hasSlides = job.enabled[2], hasSubs = job.enabled[4];
+  const ok = { slides: hasSlides, subs: hasSubs, cut: true };
+  if (!ok[tab]) tab = hasSlides ? "slides" : hasSubs ? "subs" : "cut";
+  const busy = job.status === "running";
+  const base = `/api/jobs/${encodeURIComponent(id)}`;
+  const [sl, sb, ct] = await Promise.all([
+    hasSlides ? api(`${base}/slides`) : { rows: [], pages: 0 },
+    hasSubs ? api(`${base}/subs`) : { cues: [] },
+    api(`${base}/cut`),
+  ]);
+  const rows = sl.rows.map((r) => ({ ...r }));
+  const cues = sb.cues.map((c) => ({ ...c }));
+  let chunks = ct.chunks;          // 目前（或預覽中）的剪輯：[開始, 結束, 保留?]
+  let skipCut = tab === "cut";     // 播放時跳過會剪掉的地方
+  let dirty = false;
+  const crumbName = { slides: "搭配簡報 › 換頁時間", subs: "字幕 › 逐句校對", cut: "剪掉靜音 › 預覽與門檻" }[tab];
+  const weakCount = () => rows.filter((r) => r.weak).length;
+
+  app.innerHTML = `
+  <section class="editor">
+    <div class="row" style="justify-content:space-between">
+      <div class="crumb"><a href="#/job/${encodeURIComponent(id)}">處理流程</a> › ${crumbName} <span id="weak-badge"></span></div>
+      <a class="btn" href="#/job/${encodeURIComponent(id)}">回到流程</a>
+    </div>
+    ${busy ? '<div class="warn">正在處理中，可以先看、先改，等處理完再存檔。</div>' : ""}
+    ${!job.proxy ? '<div class="warn" style="font-size:14px">預覽小檔還在產生中，先直接播放原始影片（長影片拖動可能較慢）。</div>' : ""}
+    <div class="cols">
+      <div class="main" style="display:flex;flex-direction:column;gap:12px">
+        <div class="stage">
+          <div class="screen">
+            <video id="v" preload="metadata" src="${base}/media/source"></video>
+            ${hasSlides ? '<img class="pip" id="pip" alt="這時候的投影片">' : ""}
+            <div class="cap"><span id="cap" class="hidden"></span></div>
+          </div>
+          <div class="controls">
+            <button id="b-back" aria-label="倒退 5 秒">${ICON.back}</button>
+            <button id="b-play" class="play" aria-label="播放">${ICON.play}</button>
+            <button id="b-fwd" aria-label="快轉 5 秒">${ICON.fwd}</button>
+            <span class="num" id="clock" style="margin-left:8px">0:00.0</span>
+            <label class="row" style="gap:6px;font-size:13px;margin-left:12px"><input type="checkbox" id="skip" ${skipCut ? "checked" : ""}>跳過會剪掉的地方</label>
+          </div>
+        </div>
+        <section class="card timeline" aria-label="時間軸">
+          <div class="track"><span class="lab">剪輯</span><div class="lane" id="lane-cut" style="height:18px"></div></div>
+          ${hasSlides ? '<div class="track"><span class="lab">簡報</span><div class="lane" id="lane-slides"></div></div>' : ""}
+          ${hasSubs ? '<div class="track"><span class="lab">字幕</span><div class="lane" id="lane-subs" style="height:18px"></div></div>' : ""}
+          <p class="muted" style="margin:0;font-size:12px">全部用原始影片的時間。剪輯軌的灰色是會剪掉的靜音，簡報軌的黃色是信心低的換頁。點時間軸可以跳過去。</p>
+        </section>
+      </div>
+      <aside class="side card" style="max-width:460px;flex-basis:400px">
+        <div class="tabs" role="tablist" aria-label="編輯項目">
+          ${[["slides", "簡報"], ["subs", "字幕"], ["cut", "剪輯"]].map(([k, n]) =>
+            `<button role="tab" aria-selected="${k === tab}" ${ok[k] ? "" : "disabled"} data-tab="${k}">${n}</button>`).join("")}
+        </div>
+        <div id="panel" style="display:flex;flex-direction:column;gap:12px;margin-top:14px"></div>
+      </aside>
+    </div>
+  </section>`;
+
+  const v = $("#v");
+  const dur = () => (isFinite(v.duration) && v.duration > 0 ? v.duration : job.duration || 1);
+  const seek = (t) => { v.currentTime = Math.max(0, Math.min(t, dur() - 0.05)); };
+  $$("[data-tab]").forEach((b) => b.addEventListener("click", () => {
+    if (dirty && !confirm("還沒存檔，確定要切換？")) return;
+    dirty = false;
+    location.hash = `#/job/${encodeURIComponent(id)}/edit?tab=${b.dataset.tab}`;
+  }));
+  $("#b-play").addEventListener("click", () => (v.paused ? v.play() : v.pause()));
+  $("#b-back").addEventListener("click", () => seek(v.currentTime - 5));
+  $("#b-fwd").addEventListener("click", () => seek(v.currentTime + 5));
+  $("#skip").addEventListener("change", (e) => { skipCut = e.target.checked; });
+  v.addEventListener("play", () => { $("#b-play").innerHTML = ICON.pause; $("#b-play").setAttribute("aria-label", "暫停"); });
+  v.addEventListener("pause", () => { $("#b-play").innerHTML = ICON.play; $("#b-play").setAttribute("aria-label", "播放"); });
+  v.addEventListener("loadedmetadata", () => { drawLanes(); tick(); });
+  v.addEventListener("timeupdate", tick);
+  v.addEventListener("seeked", tick);
+  window.onbeforeunload = () => (dirty ? true : undefined);
+  const markDirty = () => { dirty = true; const b = $("#save"); if (b && !b.textContent.startsWith("＊")) b.textContent = "＊" + b.textContent; };
+
+  // 時間軸
+  function drawLanes() {
+    const D = dur();
+    const pct = (t) => (100 * t / D).toFixed(3) + "%";
+    $("#lane-cut").innerHTML = (chunks.length ? chunks.filter((c) => !c[2]).map(([a, b]) =>
+      `<div class="blk spk" style="left:${pct(a)};width:${pct(b - a)};background:#9CA3AF"></div>`).join("")
+      : '<div class="muted" style="padding:1px 6px;font-size:11px">還沒有剪輯結果</div>') + '<div class="head"></div>';
+    const ls = $("#lane-slides");
+    if (ls) {
+      const sorted = [...rows].sort((a, b) => a.time - b.time);
+      const segs = [];
+      if (!sorted.length || sorted[0].time > 0) segs.push({ a: 0, page: "-" });
+      sorted.forEach((r) => segs.push({ a: r.time, page: r.page, weak: r.weak }));
+      ls.innerHTML = segs.map((x, i) => {
+        const b = i + 1 < segs.length ? segs[i + 1].a : D;
+        return `<div class="blk ${x.page === "-" ? "spk" : ""} ${x.weak ? "weak" : ""}" style="left:${pct(x.a)};width:${pct(b - x.a)}">${x.page === "-" ? "講者" : esc(x.page)}</div>`;
+      }).join("") + '<div class="head"></div>';
+    }
+    const lb = $("#lane-subs");
+    if (lb) lb.innerHTML = cues.map((c) => `<div class="blk sub" style="left:${pct(c.start)};width:${pct(c.end - c.start)}"></div>`).join("") + '<div class="head"></div>';
+    $$(".lane").forEach((l) => (l.onclick = (e) => { const r = l.getBoundingClientRect(); seek(((e.clientX - r.left) / r.width) * dur()); }));
+  }
+  let lastCue = -2;
+  function tick() {
+    const t = v.currentTime, D = dur();
+    if (skipCut && !v.paused) {
+      const c = chunks.find(([a, b, keep]) => !keep && t >= a && t < b - 0.05);
+      if (c) { v.currentTime = c[1]; return; }
+    }
+    $("#clock").textContent = `${fmt(t)} / ${fmt(D)}`;
+    $$(".lane .head").forEach((h) => (h.style.left = (100 * t / D) + "%"));
+    // 這時候的投影片
+    let cur = -1;
+    rows.forEach((r, i) => { if (r.time <= t + 0.01 && (cur < 0 || r.time >= rows[cur].time)) cur = i; });
+    const pip = $("#pip");
+    if (pip) {
+      const page = cur >= 0 ? rows[cur].page : "-";
+      if (page === "-") pip.classList.add("hidden");
+      else { const u = `${base}/page/${page}.png`; if (pip.dataset.src !== u) { pip.src = u; pip.dataset.src = u; } pip.classList.remove("hidden"); }
+    }
+    // 這時候的字幕
+    const ci = cues.findIndex((c) => c.start <= t && t < c.end);
+    const cap = $("#cap");
+    if (hasSubs) { cap.textContent = ci >= 0 ? cues[ci].text : ""; cap.classList.toggle("hidden", ci < 0); }
+    if (tab === "slides") $$("#panel .item").forEach((el) => el.classList.toggle("cur", +el.dataset.i === cur));
+    if (tab === "subs" && ci !== lastCue) {
+      lastCue = ci;
+      $$("#panel .item").forEach((el) => el.classList.toggle("cur", +el.dataset.i === ci));
+      const el = $(`#panel .item[data-i="${ci}"]`);
+      if (el && !v.paused && !el.contains(document.activeElement)) el.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  const panel = $("#panel");
+  const saveBtn = (label) => `<button class="btn primary" id="save" ${busy ? "disabled" : ""}>${label}</button>`;
+
+  if (tab === "slides") {
+    const pageOpts = (p) => `<option value="-" ${p === "-" ? "selected" : ""}>講者全螢幕</option>` +
+      Array.from({ length: sl.pages }, (_, k) => `<option value="${k + 1}" ${String(k + 1) === String(p) ? "selected" : ""}>第 ${k + 1} 頁</option>`).join("");
+    const draw = () => {
+      rows.sort((a, b) => a.time - b.time);
+      $("#weak-badge").innerHTML = weakCount() ? `<span class="badge" style="background:#FEF3C7;color:#92400E">${weakCount()} 處待確認</span>` : "";
+      panel.innerHTML = `
+        <div class="row"><button class="btn" id="add">在目前位置加換頁</button>
+          ${weakCount() ? '<button class="btn" id="next-weak">下一處待確認</button>' : ""}</div>
+        <div class="list">${rows.map((r, i) => `
+          <div class="item ${r.weak ? "weak" : ""}" data-i="${i}">
+            <input class="tm num" value="${fmt(r.time)}" aria-label="換頁時間" data-k="time">
+            <select data-k="page" aria-label="顯示">${pageOpts(r.page)}</select>
+            <span class="row" style="gap:4px;flex-wrap:nowrap">
+              <button class="icon" data-act="here" title="改成目前播放位置" aria-label="改成目前播放位置">⌖</button>
+              <button class="icon" data-act="go" title="跳到這裡" aria-label="跳到這裡">${ICON.play}</button>
+              <button class="icon" data-act="del" title="刪除" aria-label="刪除">${ICON.del}</button></span>
+            ${r.note || r.weak ? `<div class="note">${esc(r.note.replace("（信心低，請確認）", ""))}${r.weak ? ' <button class="btn good" data-act="ok" style="min-height:32px;padding:0 10px;margin-left:6px">正確，確認</button>' : ""}</div>` : ""}
+          </div>`).join("")}</div>
+        <p class="muted" style="margin:0">存檔後從「搭配簡報」重新處理，不用重新降噪、聽寫。</p>
+        <div class="row">${saveBtn("存檔並重新合成")}</div>`;
+      $("#add").onclick = () => {
+        const t = Math.round(v.currentTime * 10) / 10;
+        if (rows.some((r) => Math.abs(r.time - t) < 0.05)) return toast("這個時間已經有換頁了");
+        const prev = [...rows].reverse().find((r) => r.time < t);
+        const next = prev && prev.page !== "-" ? String(Math.min(+prev.page + 1, sl.pages)) : "1";
+        rows.push({ time: t, page: next, note: "手動加入", weak: false }); markDirty(); redraw();
+      };
+      $("#next-weak")?.addEventListener("click", () => {
+        const w = rows.filter((r) => r.weak);
+        const r = w.find((r) => r.time > v.currentTime + 0.2) || w[0];
+        if (r) seek(r.time - 1);
+      });
+      $$(".item", panel).forEach((el) => {
+        const r = rows[+el.dataset.i];
+        $('[data-k="time"]', el).onchange = (e) => {
+          const t = parseTime(e.target.value);
+          if (isNaN(t) || t < 0 || t >= dur()) { toast("時間格式像 1:23.5，且要在影片長度內"); e.target.value = fmt(r.time); return; }
+          r.time = t; r.weak = false; markDirty(); redraw();
+        };
+        $('[data-k="page"]', el).onchange = (e) => { r.page = e.target.value; r.weak = false; markDirty(); redraw(); };
+        el.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => {
+          const act = b.dataset.act;
+          if (act === "go") return seek(r.time);
+          if (act === "here") { r.time = Math.round(v.currentTime * 10) / 10; r.weak = false; }
+          if (act === "del") rows.splice(rows.indexOf(r), 1);
+          if (act === "ok") r.weak = false;
+          markDirty(); redraw();
+        }));
+      });
+      $("#save").onclick = async () => {
+        try { await api(`${base}/slides`, { method: "PUT", body: { rows } }); dirty = false; await rerun(id, 3); }
+        catch (e) { toast(e.message, 4000); }
+      };
+    };
+    var redraw = () => { draw(); drawLanes(); tick(); };
+    draw();
+  } else if (tab === "subs") {
+    let filter = "";
+    const draw = () => {
+      const q = filter.trim();
+      panel.innerHTML = `
+        <div class="row"><input class="inp" id="q" placeholder="搜尋字幕" value="${esc(filter)}" style="flex:1;min-width:0" aria-label="搜尋字幕">
+          <span class="muted">${cues.length} 句</span></div>
+        <div class="row"><input class="inp" id="find" placeholder="找" style="flex:1;min-width:0" aria-label="要取代的文字">
+          <input class="inp" id="repl" placeholder="取代成" style="flex:1;min-width:0" aria-label="取代成"><button class="btn" id="replace">全部取代</button></div>
+        <div class="list">${cues.map((c, i) => q && !c.text.includes(q) ? "" : `
+          <div class="item" data-i="${i}" style="grid-template-columns:auto 1fr">
+            <button class="btn num" data-act="go" style="min-height:40px;padding:0 8px;font-size:13px" aria-label="跳到 ${fmt(c.start)}">${fmt(c.start)}</button>
+            <textarea rows="1" aria-label="${fmt(c.start)} 的字幕">${esc(c.text)}</textarea>
+          </div>`).join("")}</div>
+        ${cues.length ? "" : '<p class="muted">還沒有講稿（處理完「語音聽寫」之後才會有）。</p>'}
+        <p class="muted" style="margin:0">講稿用原始影片的時間；存檔後換算成剪輯後的時間重新燒錄，不會重新聽寫。之後改剪靜音也不會失效。</p>
+        <div class="row">${saveBtn("存檔並重新燒錄")}</div>`;
+      $("#q").oninput = (e) => { filter = e.target.value; const pos = e.target.selectionStart; draw(); $("#q").focus(); $("#q").setSelectionRange(pos, pos); };
+      $$(".item", panel).forEach((el) => {
+        const c = cues[+el.dataset.i];
+        $("textarea", el).oninput = (e) => { c.text = e.target.value; markDirty(); lastCue = -2; tick(); };
+        $("[data-act=go]", el).onclick = () => seek(c.start + 0.01);
+      });
+      $("#replace").onclick = () => {
+        const f = $("#find").value, r = $("#repl").value;
+        if (!f) return;
+        let n = 0;
+        cues.forEach((c) => { const parts = c.text.split(f); n += parts.length - 1; c.text = parts.join(r); });
+        if (n) { markDirty(); draw(); lastCue = -2; tick(); }
+        toast(n ? `取代了 ${n} 處` : "找不到");
+      };
+      $("#save").onclick = async () => {
+        try { await api(`${base}/subs`, { method: "PUT", body: { cues } }); dirty = false; await rerun(id, 5); }
+        catch (e) { toast(e.message, 4000); }
+      };
+    };
+    draw();
+  } else {
+    const o = job.options;
+    const kept = () => chunks.filter((c) => c[2]).reduce((a, c) => a + c[1] - c[0], 0);
+    const total = () => chunks.reduce((a, c) => a + c[1] - c[0], 0);
+    const summary = () => chunks.length
+      ? `剪掉 <b>${mins(total() - kept())}</b>，剩下 <b>${mins(kept())}</b>（${chunks.filter((c) => !c[2]).length} 處）`
+      : "還沒有剪輯結果，按「分析」看看會剪掉多少。";
+    panel.innerHTML = `
+      <label class="row"><input type="checkbox" id="c-on" ${job.enabled[3] ? "checked" : ""}>剪掉靜音</label>
+      <label class="field">靜音門檻：<span class="num" id="th-v">${parseFloat(o.threshold)}%</span>
+        <input type="range" id="c-th" min="1" max="15" step="0.5" value="${parseFloat(o.threshold)}" style="accent-color:var(--accent);min-height:44px"></label>
+      <p class="muted" style="margin:0">數字越大，越小聲的地方會被當成靜音剪掉。剪太多就調低。</p>
+      <label class="field">說話前後保留（秒）<input id="c-mg" class="num" value="${parseFloat(o.margin)}" inputmode="decimal"></label>
+      <div class="row"><button class="btn" id="analyze">分析（不輸出影片）</button><span class="muted" id="an-st"></span></div>
+      <div class="kv"><span class="k">結果</span><span class="v" id="sum">${summary()}</span></div>
+      <p class="muted" style="margin:0">勾著「跳過會剪掉的地方」播放，就是剪完的樣子。滿意了再套用，長影片可以省下好幾次重新編碼。</p>
+      <div class="row">${saveBtn("套用並從剪靜音重新處理")}</div>`;
+    $("#c-th").oninput = (e) => { $("#th-v").textContent = e.target.value + "%"; };
+    $("#analyze").onclick = async () => {
+      const mg = parseFloat($("#c-mg").value);
+      if (!(mg >= 0)) return toast("保留秒數要是數字");
+      $("#analyze").disabled = true; $("#an-st").textContent = "分析中…（長影片約需幾十秒）";
+      try {
+        const r = await api(`${base}/cutpreview`, { method: "POST", body: { threshold: $("#c-th").value + "%", margin: mg + "s" } });
+        chunks = r.chunks; $("#sum").innerHTML = summary(); drawLanes(); markDirty();
+        $("#an-st").textContent = "完成，可以播放預覽";
+      } catch (e) { toast(e.message, 4000); $("#an-st").textContent = ""; }
+      $("#analyze").disabled = false;
+    };
+    $("#save").onclick = () => {
+      const mg = parseFloat($("#c-mg").value);
+      if (!(mg >= 0)) return toast("保留秒數要是數字");
+      dirty = false;
+      rerun(id, 4, { cut: $("#c-on").checked, threshold: $("#c-th").value + "%", margin: mg + "s" });
+    };
+  }
+  drawLanes();
+}
+
+route();

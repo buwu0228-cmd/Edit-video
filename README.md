@@ -4,6 +4,22 @@
 
 用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音，用 HyperFrames 製作片頭、人名條、片尾等動態設計，用 MakeMyClip Editor 以時間軸方式整理口說影片，以及用 ffmpeg-skill 輸出各平台規格並自動檢查。
 
+## 最簡單的用法：網頁介面
+
+```bash
+scripts/setup.sh     # 第一次先安裝
+scripts/web.sh       # 打開 http://127.0.0.1:8765
+```
+
+1. **開始**：把影片（和 PDF 簡報）拖進來，勾選要做的事，按「開始處理」。
+2. **處理流程**：8 個步驟依序執行，每一步顯示進度和剩餘時間；需要人確認的地方（例如換頁信心低的頁）集中在右邊。完成後可以直接播放、下載。
+3. **進階編輯**：從流程或「待確認」點進來。
+   - 簡報：逐頁調整換頁時間（可用目前播放位置），右上角即時顯示那時候的投影片。
+   - 字幕：逐句校對、全部取代。
+   - 剪輯：調整靜音門檻後按「分析」，只分析聲音不輸出影片，播放時自動跳過會剪掉的地方，滿意了再套用。
+
+改完只從受影響的步驟重跑（改字幕只重新燒錄，改換頁不用重新降噪、聽寫）。處理都在這台電腦上進行，伺服器只接受本機連線。
+
 ## 專案結構
 
 ```
@@ -11,6 +27,7 @@ edit-video/
 ├── input/          # 放原始影片（不進版控）
 ├── output/         # 處理後的影片（不進版控）
 ├── subtitles/      # 字幕檔（.srt / .ass）
+├── web/                # 網頁介面（server.py 只用 Python 標準庫，static/ 是前端）
 ├── scripts/
 │   ├── trim.sh         # 裁剪片段
 │   ├── concat.sh       # 拼接多支影片
@@ -20,6 +37,8 @@ edit-video/
 │   ├── denoise.sh      # 去除聲音雜音
 │   ├── slides.py       # PDF 簡報＋講者子母畫面
 │   ├── slide_sync.py   # 自動判斷換頁時間
+│   ├── srt_remap.py    # 字幕時間換算（原始影片 → 剪掉靜音後）
+│   ├── web.sh          # 開啟網頁介面
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
@@ -89,12 +108,13 @@ scripts/pipeline.sh input/talk.mp4 --denoise \
 | 步驟 | 工具 | 開關 |
 | --- | --- | --- |
 | 1. 去除雜音 | ffmpeg-skill | 有給 `--denoise` 才做；可指定 `light`／`medium`（預設）／`strong` |
-| 2. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 才做；換頁時間自動判斷（存成 `slide-times.txt`），或用 `--slide-times` 指定；`--pip-pos`、`--pip-size` 調整講者畫面 |
-| 3. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整 |
-| 4. 自動字幕並燒錄 | Whisper | 預設執行；`--no-subs` 關閉，`--model`、`--language` 調整 |
-| 5. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
-| 6. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
-| 7. 平台輸出與規格檢查 | ffmpeg-skill | `--platforms`（預設 `youtube`）、`--fit`、`--blur`；`--no-deliver` 跳過 |
+| 2. 聽寫 | Whisper | 要字幕或自動換頁時執行，**只聽一次**、用原始影片的時間；`--model`、`--language` 調整，`--transcript` 沿用校對過的講稿 |
+| 3. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 才做；換頁時間自動判斷（存成 `slide-times.txt`），或用 `--slide-times` 指定；`--pip-pos`、`--pip-size` 調整講者畫面 |
+| 4. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整；同時記下剪輯時間軸 `work/cut.json` |
+| 5. 字幕 | srt_remap＋FFmpeg | 預設執行；把講稿換算成剪輯後的時間再燒進影片；`--no-subs` 關閉 |
+| 6. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
+| 7. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
+| 8. 平台輸出與規格檢查 | ffmpeg-skill | `--platforms`（預設 `youtube`）、`--fit`、`--blur`；`--no-deliver` 跳過；超過平台長度上限的自動略過 |
 
 `--accent "#2f80ed"` 可統一人名條、片頭、片尾的主色。結果放在 `output/<檔名>/`：
 
@@ -103,11 +123,21 @@ output/talk/
 ├── final.mp4                 # 成品
 ├── final_youtube.mp4         # 各平台版本（音量已標準化）
 ├── final_youtube_check.txt   # 規格檢查報告
-├── subtitles.srt             # 自動產生的字幕，可校對
-└── work/                     # 中間檔，確認後可刪除
+├── transcript.srt            # 講稿（原始影片的時間），校對改這個
+├── subtitles.srt             # 換算成剪輯後時間、燒進影片的字幕
+└── work/                     # 中間檔（重跑某一步時會用到），確認後可刪除
 ```
 
-**校對字幕後重跑**：修改 `output/talk/subtitles.srt`，再加上 `--srt output/talk/subtitles.srt` 重新執行。這次會跳過聽寫、直接用你改好的字幕（剪靜音的結果每次都一樣，所以時間會對齊）。
+**校對字幕後重跑**：修改 `output/talk/transcript.srt`，再加上 `--transcript output/talk/transcript.srt` 重新執行。這次會跳過聽寫；講稿用的是原始影片的時間，所以就算同時改了 `--threshold`、`--margin`，字幕也會重新換算對齊，不用重新校對。已經是剪輯後時間的字幕檔，則用 `--srt` 直接燒錄。
+
+#### 長影片（1 小時以上）
+
+- **花最多時間的是聽寫和重新編碼**。整個流程只聽寫一次；中間檔用較快的編碼設定（`ENC_PRESET=veryfast`、`ENC_CRF=18`，畫質不降、檔案較大），最後的平台輸出才用正式設定。實測數字見下方「長影片實測」。
+- **先預覽再套用**：網頁介面的「剪輯」分頁可以只分析聲音（1 小時約幾十秒），播放時自動跳過會剪掉的地方，確定了再重新處理。
+- **改了只重跑需要的步驟**：網頁介面會沿用 `work/` 裡前面步驟的結果。
+- **硬碟**：`work/` 會保留降噪、簡報、剪靜音後的影片，約原始檔的 3～4 倍；確認成品後可以刪除。
+- **平台長度上限**：Shorts 3 分鐘、Reels 90 秒、TikTok 與 LinkedIn 10 分鐘、X 140 秒、Facebook 4 小時、YouTube 12 小時。超過的會略過並提醒，請先用 `scripts/trim.sh` 剪出精華再輸出。
+- **預覽**：網頁介面會另外做一個 540p 的預覽小檔（`work/proxy.mp4`），拖動長影片、手機 HEVC 影片才會順。
 
 完整選項：`scripts/pipeline.sh --help`。以下是每個步驟的個別腳本。
 
@@ -442,7 +472,7 @@ npx skills add MakeMyClip/editor
 
 ```bash
 tests/run.sh                    # 全部測試（約 3 分鐘）
-tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline
+tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline web
 ```
 
 測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。執行前請先跑過 `scripts/setup.sh`。

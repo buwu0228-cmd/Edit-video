@@ -10,5 +10,5 @@ case "$sub" in
   *.ass) vf="ass='${sub}'" ;;
   *)     vf="subtitles='${sub}':force_style='FontName=${font},FontSize=18,Outline=2,MarginV=40'" ;;
 esac
-ffmpeg -y -i "$in" -vf "$vf" -c:v libx264 -crf 20 -preset medium -c:a copy "$out"
+ffmpeg -y -i "$in" -vf "$vf" -c:v libx264 -crf "${ENC_CRF:-20}" -preset "${ENC_PRESET:-medium}" -c:a copy "$out"
 echo "已輸出：$out"

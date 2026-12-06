@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """產生測試用的 16:9 PDF 簡報：每頁一個底色和「Slide N」文字。
 
-用法：python3 tests/make_pdf.py <輸出.pdf> [頁數]
+用法：python3 tests/make_pdf.py <輸出.pdf> [頁數] [標題1,標題2,…]
 底色依序為紅、綠、藍、黃…，測試會量測畫面顏色來確認換頁時間。
 """
 import sys
@@ -9,7 +9,7 @@ import sys
 COLORS = [(1, 0, 0), (0, 0.8, 0), (0, 0, 1), (1, 1, 0), (1, 0, 1), (0, 1, 1)]
 
 
-def make(path: str, pages: int) -> None:
+def make(path: str, pages: int, titles=()) -> None:
     W, H = 960, 540
     objs = []  # 物件內容（編號從 1 開始）
 
@@ -23,7 +23,10 @@ def make(path: str, pages: int) -> None:
     for i in range(pages):
         r, g, b = COLORS[i % len(COLORS)]
         stream = (f"{r} {g} {b} rg 0 0 {W} {H} re f "
-                  f"1 1 1 rg BT /F1 96 Tf 250 230 Td (Slide {i + 1}) Tj ET").encode()
+                  f"1 1 1 rg BT /F1 96 Tf 250 230 Td (Slide {i + 1}) Tj ET")
+        if i < len(titles):  # 英文標題（給自動換頁測試比對用）
+            stream += f" 1 1 1 rg BT /F1 40 Tf 120 130 Td ({titles[i]}) Tj ET"
+        stream = stream.encode()
         content = add(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
         kids.append(add(
             b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] /Contents %d 0 R "
@@ -46,4 +49,5 @@ def make(path: str, pages: int) -> None:
 
 
 if __name__ == "__main__":
-    make(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 3)
+    make(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 3,
+         sys.argv[3].split(",") if len(sys.argv) > 3 else ())

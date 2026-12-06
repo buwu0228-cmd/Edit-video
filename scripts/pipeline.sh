@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# 一鍵完整流程：降噪 → 簡報子母畫面 → 剪靜音 → 自動字幕 → 人名條 → 片頭／片尾 → 各平台輸出與規格檢查
+# 一鍵完整流程：降噪 → 聽寫 → 簡報子母畫面 → 剪靜音 → 字幕 → 人名條 → 片頭／片尾 → 各平台輸出
 #
 # 用法：pipeline.sh <影片> [選項]
 #
 # 降噪（ffmpeg-skill）
 #   --denoise [強度]         去除聲音雜音，強度 light / medium（預設）/ strong
+# 聽寫（Whisper，只聽一次，字幕和自動換頁共用）
+#   --model 模型             tiny / base / small（預設）/ medium / large-v3
+#   --language 代碼          語音語言，預設 zh
+#   --transcript 檔案        不聽寫，沿用這個講稿（原始影片時間的 SRT，例如上次的 transcript.srt）
 # 簡報子母畫面（有給 --slides 才做）
 #   --slides 簡報.pdf        要搭配的簡報
 #   --slide-times 時間表.txt 手動換頁時間表，格式見 scripts/slides.py --help；
@@ -16,11 +20,10 @@
 #   --no-cut                 不剪靜音
 #   --threshold 門檻         多小聲算靜音，例如 4%（預設）
 #   --margin 秒數            說話前後保留的時間，例如 0.2s（預設）
-# 字幕（Whisper）
+#   --cut-map 檔案           輸入已經剪過時，沿用那次的剪輯時間軸（cut.json）換算字幕時間
+# 字幕
 #   --no-subs                不加字幕
-#   --model 模型             tiny / base / small（預設）/ medium / large-v3
-#   --language 代碼          語音語言，預設 zh
-#   --srt 檔案               不聽寫，直接使用這個（校對過的）字幕檔
+#   --srt 檔案               直接使用這個字幕檔（時間要對應剪完靜音後的影片）
 # 人名條（HyperFrames，有給 --name 才加）
 #   --name 姓名  --role 職稱  --name-at 秒數（預設 2）
 # 片頭／片尾（HyperFrames）
@@ -30,6 +33,7 @@
 #   --accent 色碼                            人名條、片頭、片尾的主色，例如 "#ff5a36"
 # 輸出（ffmpeg-skill）
 #   --platforms 平台,平台    預設 youtube；可用 youtube,shorts,reels,tiktok,x,linkedin,facebook,prores
+#                            超過平台長度上限的會略過並提醒（例如 Shorts 3 分鐘）
 #   --fit pad|crop / --blur   比例不同時的處理方式（預設 pad 加黑邊）
 #   --no-deliver             只輸出 final.mp4，不做平台輸出
 #   -o 資料夾                輸出資料夾（預設 output/<檔名>/）
@@ -39,18 +43,39 @@
 #   scripts/pipeline.sh input/talk.mp4 --title "三分鐘學會剪片" --name "林小美" --role "主持人" \
 #       --end-card --platforms youtube,shorts,reels --blur
 #
-# 校對字幕：第一次跑完後修改 <輸出資料夾>/subtitles.srt，再加上
-#   --srt <輸出資料夾>/subtitles.srt 重新執行即可（剪靜音的結果每次都相同）。
+# 校對字幕：第一次跑完後修改 <輸出資料夾>/transcript.srt（原始影片的時間），再加上
+#   --transcript <輸出資料夾>/transcript.srt 重新執行；改了剪靜音的門檻也不用重新校對。
+#
+# 中間檔用較快的編碼設定（ENC_PRESET=veryfast、ENC_CRF=18，畫質不變、檔案較大），
+# 可用環境變數改掉。長影片請預留約 原始檔 ×4 的硬碟空間給 <輸出資料夾>/work/。
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 # 優先使用 setup.sh 建立的 .venv
 VENV="$(cd "$(dirname "$0")/.." && pwd)/.venv"
 if [ -x "$VENV/bin/python" ]; then PY="${PYTHON:-$VENV/bin/python}"; else PY="${PYTHON:-python3}"; fi
+if [ -x "$VENV/bin/auto-editor" ]; then AE="${AUTO_EDITOR:-$VENV/bin/auto-editor}"; else AE="${AUTO_EDITOR:-auto-editor}"; fi
+export ENC_PRESET="${ENC_PRESET:-veryfast}" ENC_CRF="${ENC_CRF:-18}"
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 1; }
 die() { echo "錯誤：$*" >&2; exit 1; }
 step() { echo; echo "━━ $* ━━" >&2; }
+# ffmpeg 的進度：PIPELINE_PROGRESS=1（網頁介面）時逐行輸出，否則只留最後一行
+progress() {
+  if [ -n "${PIPELINE_PROGRESS:-}" ]; then
+    tr '\r' '\n' | grep --line-buffered -E 'time=|~[0-9.]+~[0-9.]+~|錯誤|[Ee]rror|已輸出' >&2 || true
+  else
+    tail -1 >&2
+  fi
+}
+duration() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1"; }
+# 各平台影片長度上限（秒），與 ffmpeg-skill 的平台規格一致
+limit_for() {
+  case "$1" in
+    shorts) echo 180 ;; reels) echo 90 ;; tiktok|linkedin) echo 600 ;; x) echo 140 ;;
+    facebook) echo 14400 ;; *) echo 43200 ;;
+  esac
+}
 
 [ $# -ge 1 ] || usage
 case "$1" in -h|--help) usage ;; esac
@@ -59,8 +84,8 @@ in="$1"; shift
 
 denoise=""
 slides="" slide_times="" pip_pos="" pip_size=""
-cut=1 threshold="4%" margin="0.2s"
-subs=1 model="small" language="zh" srt=""
+cut=1 threshold="4%" margin="0.2s" cut_map=""
+subs=1 model="small" language="zh" srt="" transcript=""
 name="" role="" name_at=2
 title="" subtitle="" end_card=0 headline="" cta="" accent=""
 platforms="youtube" fit="pad" blur=0 deliver=1 outdir=""
@@ -75,10 +100,12 @@ while [ $# -gt 0 ]; do
     --no-cut) cut=0; shift ;;
     --threshold) threshold="$2"; shift 2 ;;
     --margin) margin="$2"; shift 2 ;;
+    --cut-map) cut_map="$2"; shift 2 ;;
     --no-subs) subs=0; shift ;;
     --model) model="$2"; shift 2 ;;
     --language) language="$2"; shift 2 ;;
     --srt) srt="$2"; shift 2 ;;
+    --transcript) transcript="$2"; shift 2 ;;
     --name) name="$2"; shift 2 ;;
     --role) role="$2"; shift 2 ;;
     --name-at) name_at="$2"; shift 2 ;;
@@ -97,6 +124,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -z "$srt" ] || [ -f "$srt" ] || die "找不到字幕檔：$srt"
+[ -z "$transcript" ] || [ -f "$transcript" ] || die "找不到講稿：$transcript"
+[ -z "$cut_map" ] || [ -f "$cut_map" ] || die "找不到剪輯時間軸：$cut_map"
 if [ -n "$slides$slide_times" ]; then
   [ -n "$slides" ] || die "--slide-times 要搭配 --slides 使用"
   [ -f "$slides" ] || die "找不到簡報：$slides"
@@ -107,31 +136,46 @@ base="$(basename "${in%.*}")"
 outdir="${outdir:-output/$base}"
 work="$outdir/work"
 mkdir -p "$work"
-# 字幕檔先複製一份，避免之後被覆寫
+# 字幕、講稿先複製一份，避免之後被覆寫
 abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
-if [ -n "$srt" ] && [ "$(abs "$srt")" != "$(abs "$outdir/subtitles.srt")" ]; then
-  cp "$srt" "$outdir/subtitles.srt"
-fi
+copy_in() { [ "$(abs "$1")" = "$(abs "$2")" ] || cp "$1" "$2"; }
+[ -z "$srt" ] || copy_in "$srt" "$outdir/subtitles.srt"
+[ -z "$transcript" ] || copy_in "$transcript" "$outdir/transcript.srt"
 
 cur="$in"
 start=$(date +%s)
 echo "輸入：$in" >&2
 echo "輸出資料夾：$outdir" >&2
 
-# 1. 降噪（放在聽寫之前，字幕辨識會更準）
+# 1. 降噪（放在聽寫之前，辨識會更準）
 if [ -n "$denoise" ]; then
   step "1. 降噪（${denoise}）"
   "$DIR/denoise.sh" -l "$denoise" -o "$work/00_denoise.mp4" "$cur" >&2
   cur="$work/00_denoise.mp4"
 fi
 
-# 2. 簡報子母畫面（用原始影片的時間，所以要在剪靜音之前）
+# 2. 聽寫：用原始影片的時間，只聽一次。字幕、自動換頁都用這份講稿
+auto_slides=0
+[ -n "$slides" ] && [ "${slide_times:-auto}" = auto ] && auto_slides=1
+need_transcript=0
+{ [ "$subs" -eq 1 ] && [ -z "$srt" ]; } && need_transcript=1
+[ "$auto_slides" -eq 1 ] && need_transcript=1
+if [ "$need_transcript" -eq 1 ]; then
+  if [ -n "$transcript" ]; then
+    echo "沿用講稿：$outdir/transcript.srt" >&2
+  else
+    step "2. 聽寫（Whisper）"
+    "$PY" "$DIR/transcribe.py" "$cur" --model "$model" --language "$language" --out "$outdir/transcript.srt"
+  fi
+fi
+
+# 3. 簡報子母畫面（用原始影片的時間，所以要在剪靜音之前）
 if [ -n "$slides" ]; then
-  step "2. 簡報子母畫面"
-  if [ "${slide_times:-auto}" = auto ]; then
+  step "3. 簡報子母畫面"
+  if [ "$auto_slides" -eq 1 ]; then
     echo "自動判斷換頁時間（比對講稿與投影片文字）…" >&2
     slide_times="$outdir/slide-times.txt"
-    "$PY" "$DIR/slide_sync.py" "$cur" "$slides" -o "$slide_times" --model "$model" --language "$language" >&2
+    "$PY" "$DIR/slide_sync.py" "$cur" "$slides" --srt "$outdir/transcript.srt" -o "$slide_times" >&2
     echo "換頁時間表：${slide_times}（不準的話修改後加上 --slide-times ${slide_times} 重跑）" >&2
   fi
   popts=(); [ -n "$pip_pos" ] && popts+=(--pip-pos "$pip_pos"); [ -n "$pip_size" ] && popts+=(--pip-size "$pip_size")
@@ -139,36 +183,43 @@ if [ -n "$slides" ]; then
   cur="$work/00_slides.mp4"
 fi
 
-# 3. 剪靜音
+# 4. 剪靜音：同時記下剪輯時間軸，字幕時間用它換算
 if [ "$cut" -eq 1 ]; then
-  step "3. 剪掉靜音（Auto-Editor）"
-  AE_PROGRESS=none "$DIR/cut-silence.sh" -t "$threshold" -m "$margin" -o "$work/01_cut.mp4" "$cur" >&2
+  step "4. 剪掉靜音（Auto-Editor）"
+  "$AE" "$cur" --edit "audio:threshold=${threshold}" --margin "$margin" --export v1 -o "$work/cut.json" \
+    --no-open --progress none >/dev/null
+  if [ -n "${PIPELINE_PROGRESS:-}" ]; then aep=machine; else aep=none; fi
+  AE_PROGRESS=$aep "$DIR/cut-silence.sh" -t "$threshold" -m "$margin" -o "$work/01_cut.mp4" "$cur" 2>&1 | progress
+  [ -f "$work/01_cut.mp4" ] || die "剪靜音失敗"
   cur="$work/01_cut.mp4"
+  cut_map="$work/cut.json"
 fi
 
-# 4. 字幕
+# 5. 字幕：講稿換算成剪輯後的時間再燒進影片
 if [ "$subs" -eq 1 ]; then
-  step "4. 字幕（Whisper）"
+  step "5. 字幕"
   if [ -n "$srt" ]; then
     echo "使用現有字幕：$outdir/subtitles.srt" >&2
+  elif [ -n "$cut_map" ]; then
+    "$PY" "$DIR/srt_remap.py" "$outdir/transcript.srt" "$cut_map" -o "$outdir/subtitles.srt"
   else
-    "$PY" "$DIR/transcribe.py" "$cur" --model "$model" --language "$language" --out "$outdir/subtitles.srt"
+    cp "$outdir/transcript.srt" "$outdir/subtitles.srt"
   fi
-  "$DIR/burn-subs.sh" "$cur" "$outdir/subtitles.srt" "$work/02_sub.mp4" 2>&1 | tail -1 >&2
+  "$DIR/burn-subs.sh" "$cur" "$outdir/subtitles.srt" "$work/02_sub.mp4" 2>&1 | progress
   cur="$work/02_sub.mp4"
 fi
 
-# 5. 人名條
+# 6. 人名條
 if [ -n "$name" ]; then
-  step "5. 人名條（HyperFrames）"
+  step "6. 人名條（HyperFrames）"
   "$DIR/motion.sh" lower-third --name "$name" --role "$role" --accent "$accent" -o "$work/lower-third.mov" >&2
-  "$DIR/motion.sh" overlay "$cur" "$work/lower-third.mov" --at "$name_at" -o "$work/03_name.mp4" 2>&1 | tail -1 >&2
+  "$DIR/motion.sh" overlay "$cur" "$work/lower-third.mov" --at "$name_at" -o "$work/03_name.mp4" 2>&1 | progress
   cur="$work/03_name.mp4"
 fi
 
-# 6. 片頭／片尾
+# 7. 片頭／片尾
 if [ -n "$title" ] || [ "$end_card" -eq 1 ]; then
-  step "6. 片頭／片尾（HyperFrames）"
+  step "7. 片頭／片尾（HyperFrames）"
   bookend=()
   if [ -n "$title" ]; then
     "$DIR/motion.sh" intro --title "$title" --subtitle "$subtitle" --accent "$accent" -o "$work/intro.mp4" >&2
@@ -178,29 +229,41 @@ if [ -n "$title" ] || [ "$end_card" -eq 1 ]; then
     "$DIR/motion.sh" end-card --headline "$headline" --cta "$cta" --accent "$accent" -o "$work/end-card.mp4" >&2
     bookend+=(--end "$work/end-card.mp4")
   fi
-  "$DIR/motion.sh" bookend "$cur" "${bookend[@]}" -o "$work/04_bookend.mp4" 2>&1 | tail -1 >&2
+  "$DIR/motion.sh" bookend "$cur" "${bookend[@]}" -o "$work/04_bookend.mp4" 2>&1 | progress
   cur="$work/04_bookend.mp4"
 fi
 
-# 成品
-if [ "$cur" = "$in" ]; then
-  cp "$in" "$outdir/final.mp4"
-else
-  mv "$cur" "$outdir/final.mp4"
-fi
+# 成品（輸入本身不動，其餘中間檔：重跑時需要的 00_*、01_cut 留著）
+case "$cur" in
+  "$in"|"$work/00_denoise.mp4"|"$work/00_slides.mp4"|"$work/01_cut.mp4") cp "$cur" "$outdir/final.mp4" ;;
+  *) mv "$cur" "$outdir/final.mp4" ;;
+esac
+rm -f "$work/02_sub.mp4" "$work/03_name.mp4" "$work/04_bookend.mp4"
 echo >&2
-echo "成品：$outdir/final.mp4" >&2
+final_dur="$(duration "$outdir/final.mp4")"
+echo "成品：$outdir/final.mp4（$(awk -v d="$final_dur" 'BEGIN{printf "%d:%02d", d/60, d%60}')）" >&2
 
-# 7. 平台輸出
+# 8. 平台輸出
 status=0
 if [ "$deliver" -eq 1 ]; then
-  step "7. 平台輸出與規格檢查（ffmpeg-skill）"
+  step "8. 平台輸出與規格檢查（ffmpeg-skill）"
   fitopts=(--fit "$fit"); [ "$blur" -eq 1 ] && fitopts=(--blur)
-  IFS=',' read -r -a plats <<< "$platforms"
-  "$DIR/ff.sh" deliver "$outdir/final.mp4" "${plats[@]}" "${fitopts[@]}" -d "$outdir" || status=$?
+  IFS=',' read -r -a want <<< "$platforms"
+  plats=()
+  for p in "${want[@]}"; do
+    lim="$(limit_for "$p")"
+    if awk -v d="$final_dur" -v l="$lim" 'BEGIN{exit !(d > l)}'; then
+      echo "略過 ${p}：影片 $(awk -v d="$final_dur" 'BEGIN{printf "%.0f", d/60}') 分鐘，超過這個平台的上限 $(awk -v l="$lim" 'BEGIN{printf "%g", l/60}') 分鐘（可以先用 scripts/trim.sh 剪出精華）" >&2
+    else
+      plats+=("$p")
+    fi
+  done
+  if [ ${#plats[@]} -gt 0 ]; then
+    "$DIR/ff.sh" deliver "$outdir/final.mp4" "${plats[@]}" "${fitopts[@]}" -d "$outdir" || status=$?
+  fi
 fi
 
 step "完成（$(( $(date +%s) - start )) 秒）"
 for f in "$outdir"/*; do [ "$(basename "$f")" = work ] || echo "  $f" >&2; done
-echo "（中間檔在 $work/，確認沒問題後可以刪除）" >&2
+echo "（中間檔在 $work/：$(du -sh "$work" | cut -f1)，重跑某一步時會用到，確認成品沒問題後可以刪除）" >&2
 exit "$status"
