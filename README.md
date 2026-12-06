@@ -1,6 +1,6 @@
 # Edit-video
 
-用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕。
+用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音。
 
 ## 專案結構
 
@@ -14,10 +14,11 @@ edit-video/
 │   ├── concat.sh       # 拼接多支影片
 │   ├── vertical.sh     # 轉直式 9:16（模糊背景）
 │   ├── volume.sh       # 調整音量
+│   ├── cut-silence.sh  # Auto-Editor 自動剪掉靜音
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   └── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
-├── requirements.txt    # Python 套件（faster-whisper、opencc）
+├── requirements.txt    # Python 套件（faster-whisper、opencc、auto-editor）
 ├── .gitignore
 └── README.md
 ```
@@ -26,7 +27,7 @@ edit-video/
 
 - ffmpeg（建議 4.4 以上，需含 libx264、libass）
 - 燒錄中文字幕需安裝中文字型，例如 Noto Sans CJK TC
-- 自動字幕需 Python 3.9 以上，並安裝 `requirements.txt` 中的套件
+- 自動字幕與剪靜音需 Python 3.9 以上，並安裝 `requirements.txt` 中的套件（Auto-Editor 也可用 `brew install auto-editor` 安裝）
 
 安裝方式：
 
@@ -39,7 +40,7 @@ sudo apt install ffmpeg fonts-noto-cjk
 ```
 
 ```bash
-# 自動字幕用的 Python 套件（建議在虛擬環境中安裝）
+# 自動字幕與剪靜音用的 Python 套件（建議在虛擬環境中安裝）
 pip install -r requirements.txt
 ```
 
@@ -69,6 +70,32 @@ scripts/vertical.sh input/a.mp4
 
 ```bash
 scripts/volume.sh input/a.mp4 1.5   # 1.5 倍；0.5 為減半
+```
+
+### 自動剪掉靜音（Auto-Editor）
+
+```bash
+scripts/cut-silence.sh input/a.mp4                 # 剪掉靜音，輸出 output/a_cut.mp4
+scripts/cut-silence.sh -p input/a.mp4              # 只預覽會剪掉多少
+scripts/cut-silence.sh -t 3% -m 0.3s input/a.mp4   # 調整門檻與留白
+scripts/cut-silence.sh -s 4 input/a.mp4            # 靜音改成 4 倍速，不直接剪掉
+scripts/cut-silence.sh -e premiere input/a.mp4     # 匯出 Premiere 專案，可再手動微調
+```
+
+| 選項 | 說明 | 預設 |
+| --- | --- | --- |
+| `-t` | 音量門檻，低於此值視為靜音；背景噪音大時調高 | `4%` |
+| `-m` | 說話前後保留的時間，可寫 `0.3s,0.5s`（前,後） | `0.2s` |
+| `-s` | 靜音片段改為加速播放的倍率 | 不使用（直接剪掉） |
+| `-e` | 匯出剪輯軟體專案：`premiere` / `resolve` / `final-cut-pro` / `shotcut` / `kdenlive` | 不使用（輸出影片） |
+| `-p` | 只預覽統計，不輸出 | |
+| `-o` | 輸出路徑 | `output/<檔名>_cut.mp4` |
+
+建議流程：先剪靜音，再做自動字幕，字幕時間軸才會對齊剪好的影片：
+
+```bash
+scripts/cut-silence.sh input/a.mp4
+scripts/auto-subtitle.sh output/a_cut.mp4
 ```
 
 ### 燒錄字幕
@@ -123,6 +150,8 @@ scripts/auto-subtitle.sh input/a.mp4 medium   # 改用 medium 模型
 以下工具可搭配 Claude Code、Cursor、Codex 等 AI 編碼助理使用，請在自己的電腦上安裝。
 
 ### 1. Auto-Editor：自動剪掉靜音與無效片段
+
+本專案已用 `scripts/cut-silence.sh` 包裝好常用功能。若想讓 AI 助理直接操作 Auto-Editor，可另外安裝 skill：
 
 ```bash
 npx skills add WyattBlue/auto-editor   # 安裝 skill
