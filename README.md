@@ -19,6 +19,7 @@ edit-video/
 │   ├── cut-silence.sh  # Auto-Editor 自動剪掉靜音
 │   ├── denoise.sh      # 去除聲音雜音
 │   ├── slides.py       # PDF 簡報＋講者子母畫面
+│   ├── slide_sync.py   # 自動判斷換頁時間
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
@@ -30,6 +31,7 @@ edit-video/
 ├── tests/
 │   ├── run.sh          # 端對端測試
 │   ├── make_pdf.py     # 產生測試用 PDF
+│   ├── fixtures/       # 測試用中文簡報、講稿
 │   └── mock/           # 測試用的假 Whisper
 ├── .github/workflows/test.yml   # GitHub Actions 自動測試
 ├── motion/             # HyperFrames 專案
@@ -76,7 +78,7 @@ scripts/setup.sh --no-system          # 不用 brew／apt，只建 Python 環境
 
 ```bash
 scripts/pipeline.sh input/talk.mp4 --denoise \
-  --slides slides.pdf --slide-times times.txt \
+  --slides slides.pdf \
   --title "三分鐘學會剪片" --subtitle "新手入門第一集" \
   --name "林小美" --role "主持人" \
   --end-card --platforms youtube,shorts,reels --blur
@@ -87,7 +89,7 @@ scripts/pipeline.sh input/talk.mp4 --denoise \
 | 步驟 | 工具 | 開關 |
 | --- | --- | --- |
 | 1. 去除雜音 | ffmpeg-skill | 有給 `--denoise` 才做；可指定 `light`／`medium`（預設）／`strong` |
-| 2. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 和 `--slide-times` 才做；`--pip-pos`、`--pip-size` 調整講者畫面 |
+| 2. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 才做；換頁時間自動判斷（存成 `slide-times.txt`），或用 `--slide-times` 指定；`--pip-pos`、`--pip-size` 調整講者畫面 |
 | 3. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整 |
 | 4. 自動字幕並燒錄 | Whisper | 預設執行；`--no-subs` 關閉，`--model`、`--language` 調整 |
 | 5. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
@@ -181,6 +183,31 @@ scripts/slides.py input/talk.mp4 slides.pdf times.txt --pip-pos br --pip-size 0.
 | `--bg` | 投影片比例不是 16:9 時的底色 | `black` |
 
 時間表有錯時（頁碼超出、時間倒退、超過影片長度）會指出是第幾行。一鍵流程中，簡報合成排在剪靜音之前，所以時間表要對照原始影片填寫。
+
+#### 自動判斷換頁時間
+
+不想手動填時間表時，`slide_sync.py` 會用 Whisper 聽寫影片，比對講者說的話和每頁投影片上的文字，產生時間表：
+
+```bash
+scripts/slide_sync.py input/talk.mp4 slides.pdf -o times.txt     # 產生時間表
+scripts/slides.py input/talk.mp4 slides.pdf times.txt            # 確認／修改後合成
+```
+
+```
+# 產生的 times.txt（每行附上判斷依據）
+0:00.0   1    # 「大家好，歡迎來到今天的課程」 吻合：課程、今天
+0:08.1   2    # 「第一部分是剪輯基礎，包含裁剪…」 吻合：基礎、裁剪、拼接、剪輯
+0:16.1   3    # 「再來是自動字幕，我們用語音辨識」 吻合：字幕、自動、語音、辨識
+0:24.2   4    # 「最後講輸出與發佈」 吻合：發佈、輸出
+```
+
+- 做法：中文切成雙字詞、英文取單字，越少頁出現的詞越有鑑別力；假設簡報只會往後翻（可以跳頁），用動態規劃找出整體最吻合的換頁點，換在第一次提到新頁內容的那句話之前。簡體、繁體會先統一。
+- 吻合度低的換頁會標「信心低，請確認」；沒出現的頁面、讀不到文字的頁面（只有圖片）會列出來。
+- 已經有校對過的字幕（時間對應原始影片）可用 `--srt talk.srt`，不再聽寫。
+- 換頁太頻繁就加大 `--switch-penalty`（預設 1.0）；不該跳頁卻跳了就加大 `--skip-penalty`（預設 1.5）。
+- 一鍵流程只給 `--slides` 不給 `--slide-times` 就會自動判斷，時間表存在 `output/<檔名>/slide-times.txt`；不準的話修改它，再加上 `--slide-times output/<檔名>/slide-times.txt` 重跑。
+
+限制：講者沒有提到投影片上的字、或投影片只有圖片時判斷不出來；換回講者全螢幕（`-`）不會自動判斷，需要的話自己加進時間表。
 
 ### 自動剪掉靜音（Auto-Editor）
 

@@ -143,6 +143,38 @@ t_slides_pip_pos() {
   expect_color "$T/sl_bl.mp4" 3 150 1000 "$GRAY" "左下角講者"
   expect_color "$T/sl_bl.mp4" 3 1700 120 "$RED"  "右上角是投影片"
 }
+# 換頁時間表的「時間 頁碼」轉成「頁碼@秒」，例如 1@0.0 2@3.0
+cues() { python3 - "$1" <<'PY'
+import sys
+out = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    f = line.split("#")[0].split()
+    if f:
+        m, s = f[0].split(":")
+        out.append(f"{f[1]}@{int(m) * 60 + float(s):.1f}")
+print(" ".join(out))
+PY
+}
+expect_cues() { # 時間表 "頁碼@秒 …"（每個時間容許 ±0.5 秒）
+  local got; got="$(cues "$1")"
+  python3 -c '
+import sys
+g, w = sys.argv[1].split(), sys.argv[2].split()
+ok = len(g) == len(w) and all(a.split("@")[0] == b.split("@")[0] and abs(float(a.split("@")[1]) - float(b.split("@")[1])) <= 0.5 for a, b in zip(g, w))
+sys.exit(0 if ok else 1)' "$got" "$2" || fail_with "換頁預期 $2，實際 $got"
+}
+t_slide_sync() {
+  FAKE_WHISPER_SEGMENTS=tests/fixtures/lecture-segments.json \
+    .venv/bin/python scripts/slide_sync.py "$T/gray.mp4" tests/fixtures/slides-zh.pdf -o "$T/auto.txt"
+  expect_cues "$T/auto.txt" "1@0.0 2@3.0 3@6.0 4@8.9"
+  expect_contains "$T/auto.txt" "吻合"
+  .venv/bin/python scripts/slides.py "$T/gray.mp4" tests/fixtures/slides-zh.pdf "$T/auto.txt" -o "$T/auto_sl.mp4"
+  expect_near "$(dur "$T/auto_sl.mp4")" 12 0.1
+}
+t_slide_sync_srt() { # 閒聊多、關鍵字少：要在提到新主題時才換頁，不能太早
+  .venv/bin/python scripts/slide_sync.py "$T/gray.mp4" tests/fixtures/slides-zh.pdf --srt tests/fixtures/lecture-sparse.srt -o "$T/sparse.txt"
+  expect_cues "$T/sparse.txt" "1@0.0 2@3.5 3@6.5 4@9.5"
+}
 t_slides_errors() {
   printf '0:05 9\n' > "$T/bad1.txt"
   if .venv/bin/python scripts/slides.py "$T/gray.mp4" "$T/slides.pdf" "$T/bad1.txt" -o "$T/x.mp4" 2>"$T/err.txt"; then fail_with "頁碼超出應該失敗"; fi
@@ -252,6 +284,12 @@ t_pipeline_slides() {
   scripts/pipeline.sh "$T/gray.mp4" -o "$T/pipe3" --slides "$T/slides.pdf" --slide-times "$T/times.txt" --no-cut --no-subs --no-deliver
   expect_color "$T/pipe3/final.mp4" 5.2 960 250 "$GREEN" "第 2 頁"
 }
+t_pipeline_slides_auto() {
+  FAKE_WHISPER_SEGMENTS=tests/fixtures/lecture-segments.json \
+    scripts/pipeline.sh "$T/gray.mp4" -o "$T/pipe4" --slides tests/fixtures/slides-zh.pdf --no-cut --no-subs --no-deliver
+  expect_cues "$T/pipe4/slide-times.txt" "1@0.0 2@3.0 3@6.0 4@8.9"
+  expect_near "$(dur "$T/pipe4/final.mp4")" 12 0.1
+}
 t_pipeline_srt() {
   sed 's/歡迎收看/校對過的/' "$T/pipe/subtitles.srt" > "$T/fixed.srt"
   scripts/pipeline.sh "$T/noisy.mp4" -o "$T/pipe2" --denoise --srt "$T/fixed.srt" --no-deliver
@@ -270,7 +308,8 @@ for g in "${groups[@]}"; do
     denoise) run "denoise.sh light" t_denoise_light; run "denoise.sh medium" t_denoise_medium
              run "denoise.sh strong" t_denoise_strong ;;
     slides) run "slides.py 子母畫面與換頁時間" t_slides; run "slides.py 講者位置與大小" t_slides_pip_pos
-            run "slides.py 時間表錯誤檢查" t_slides_errors ;;
+            run "slides.py 時間表錯誤檢查" t_slides_errors
+            run "slide_sync.py 自動判斷換頁" t_slide_sync; run "slide_sync.py 用字幕、關鍵字少" t_slide_sync_srt ;;
     subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
     silence) run "cut-silence.sh 剪靜音" t_cut_silence; run "cut-silence.sh 靜音加速" t_cut_silence_speed
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;
@@ -279,7 +318,7 @@ for g in "${groups[@]}"; do
     ff) run "ff.sh probe" t_ff_probe; run "ff.sh deliver youtube＋shorts" t_ff_deliver; run "ff.sh check 偵測不合規格" t_ff_check_fail ;;
     clip) run "clip.sh clean 直式＋音量" t_clip_clean; run "clip.sh clean 匯出 FCPXML" t_clip_fcpxml ;;
     pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 降噪＋校對過的字幕" t_pipeline_srt
-              run "pipeline.sh 簡報" t_pipeline_slides ;;
+              run "pipeline.sh 簡報" t_pipeline_slides; run "pipeline.sh 簡報自動換頁" t_pipeline_slides_auto ;;
     *) echo "不認得的群組：$g" >&2; exit 2 ;;
   esac
 done

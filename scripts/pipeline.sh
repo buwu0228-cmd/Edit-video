@@ -6,7 +6,10 @@
 # 降噪（ffmpeg-skill）
 #   --denoise [強度]         去除聲音雜音，強度 light / medium（預設）/ strong
 # 簡報子母畫面（有給 --slides 才做）
-#   --slides 簡報.pdf  --slide-times 時間表.txt   格式見 scripts/slides.py --help
+#   --slides 簡報.pdf        要搭配的簡報
+#   --slide-times 時間表.txt 手動換頁時間表，格式見 scripts/slides.py --help；
+#                            不給（或寫 auto）就比對講稿與投影片文字自動判斷，
+#                            結果存成 <輸出資料夾>/slide-times.txt，可修改後再用這個選項重跑
 #   --pip-pos tr|tl|br|bl    講者位置，預設 tr（右上，不擋字幕）
 #   --pip-size 比例          講者畫面寬度比例，預設 0.28
 # 剪靜音（Auto-Editor）
@@ -95,9 +98,9 @@ while [ $# -gt 0 ]; do
 done
 [ -z "$srt" ] || [ -f "$srt" ] || die "找不到字幕檔：$srt"
 if [ -n "$slides$slide_times" ]; then
-  [ -n "$slides" ] && [ -n "$slide_times" ] || die "--slides 和 --slide-times 要一起使用"
+  [ -n "$slides" ] || die "--slide-times 要搭配 --slides 使用"
   [ -f "$slides" ] || die "找不到簡報：$slides"
-  [ -f "$slide_times" ] || die "找不到時間表：$slide_times"
+  [ "${slide_times:-auto}" = auto ] || [ -f "$slide_times" ] || die "找不到時間表：$slide_times"
 fi
 
 base="$(basename "${in%.*}")"
@@ -125,6 +128,12 @@ fi
 # 2. 簡報子母畫面（用原始影片的時間，所以要在剪靜音之前）
 if [ -n "$slides" ]; then
   step "2. 簡報子母畫面"
+  if [ "${slide_times:-auto}" = auto ]; then
+    echo "自動判斷換頁時間（比對講稿與投影片文字）…" >&2
+    slide_times="$outdir/slide-times.txt"
+    "$PY" "$DIR/slide_sync.py" "$cur" "$slides" -o "$slide_times" --model "$model" --language "$language" >&2
+    echo "換頁時間表：${slide_times}（不準的話修改後加上 --slide-times ${slide_times} 重跑）" >&2
+  fi
   popts=(); [ -n "$pip_pos" ] && popts+=(--pip-pos "$pip_pos"); [ -n "$pip_size" ] && popts+=(--pip-size "$pip_size")
   "$PY" "$DIR/slides.py" "$cur" "$slides" "$slide_times" -o "$work/00_slides.mp4" ${popts[@]+"${popts[@]}"} >&2
   cur="$work/00_slides.mp4"
