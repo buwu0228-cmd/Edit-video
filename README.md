@@ -1,6 +1,6 @@
 # Edit-video
 
-用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音，用 HyperFrames 製作片頭、人名條、片尾等動態設計，以及用 MakeMyClip Editor 以時間軸方式整理口說影片。
+用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音，用 HyperFrames 製作片頭、人名條、片尾等動態設計，用 MakeMyClip Editor 以時間軸方式整理口說影片，以及用 ffmpeg-skill 輸出各平台規格並自動檢查。
 
 ## 專案結構
 
@@ -19,7 +19,8 @@ edit-video/
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
 │   ├── motion.sh       # HyperFrames 片頭／人名條／片尾
-│   └── clip.sh         # MakeMyClip Editor 一鍵整理口說影片
+│   ├── clip.sh         # MakeMyClip Editor 一鍵整理口說影片
+│   └── ff.sh           # ffmpeg-skill 平台輸出、規格檢查、41 個工具
 ├── motion/             # HyperFrames 專案
 │   ├── index.html          # 預覽用（依序播放三個模板）
 │   ├── compositions/       # intro / lower-third / end-card 模板
@@ -34,6 +35,7 @@ edit-video/
 - ffmpeg（建議 4.4 以上，需含 libx264、libass）
 - 燒錄中文字幕需安裝中文字型，例如 Noto Sans CJK TC
 - 動態設計需 Node.js 22.19 以上與 Chrome（第一次渲染時 HyperFrames 會自動處理）
+- ffmpeg-skill 需 Python 3.10 以上，安裝時需要 Node.js 16 以上
 - MakeMyClip Editor 需 Node.js 24 以上（版本不夠時腳本會透過 npx 暫時使用 Node 24）
 - 自動字幕與剪靜音需 Python 3.9 以上，並安裝 `requirements.txt` 中的套件（Auto-Editor 也可用 `brew install auto-editor` 安裝）
 
@@ -196,6 +198,44 @@ export MAKEMYCLIP_WHISPER_MODEL=/path/to/ggml-small.bin
 
 燒錄中文字幕需要系統有中文字型（例如 `sudo apt install fonts-noto-cjk`），或用 `MAKEMYCLIP_FALLBACK_FONT` 指定 .ttf／.otf／.ttc 字型檔。
 
+### 平台輸出與規格檢查（ffmpeg-skill）
+
+[ffmpeg-skill](https://github.com/kajisho5/ffmpeg-skill) 提供 41 個 FFmpeg 工具，每個工具執行後都會檢查輸出結果。第一次使用時，`scripts/ff.sh` 會自動把它安裝到專案的 `.claude/skills/ffmpeg-skill/`，在本專案使用 Claude Code 時也能直接用這個 skill。
+
+```bash
+scripts/ff.sh deliver input/a.mp4 youtube shorts reels   # 一次輸出三個平台版本，並逐一檢查規格
+scripts/ff.sh deliver input/a.mp4 tiktok --blur           # 比例不同時用模糊背景代替黑邊
+scripts/ff.sh deliver input/a.mp4 shorts --fit crop       # 裁切填滿畫面
+scripts/ff.sh deliver input/a.mp4 prores                  # 輸出 ProRes 剪輯母帶
+```
+
+`deliver` 會依平台調整解析度、編碼、色彩標記，把音量標準化到平台建議值（例如 -14 LUFS），再跑一次規格檢查。輸出檔為 `output/<檔名>_<平台>.mp4`，檢查報告為 `output/<檔名>_<平台>_check.txt`。
+
+支援平台：`youtube`、`shorts`、`reels`、`tiktok`、`x`、`linkedin`、`facebook`、`prores`。
+
+```bash
+scripts/ff.sh probe input/a.mp4            # 一行看懂影片規格
+scripts/ff.sh check output/a.mp4 reels     # 檢查是否符合平台規格（PASS/WARN/FAIL）
+scripts/ff.sh look output/a.mp4            # 產生縮圖總覽 output/a_sheet.png
+scripts/ff.sh list                         # 列出全部 41 個工具
+scripts/ff.sh doctor                       # 檢查這台電腦的 FFmpeg 能力
+```
+
+其他工具可以直接呼叫，參數說明用 `scripts/ff.sh <工具> --help` 查看：
+
+```bash
+scripts/ff.sh stabilize input/a.mp4                     # 防手震
+scripts/ff.sh denoise input/a.mp4                       # 降噪
+scripts/ff.sh fit input/a.mp4 --duration 60 --method speed   # 調整成剛好 60 秒
+scripts/ff.sh scenes input/a.mp4                        # 偵測場景切換
+```
+
+建議在完整流程的最後一步使用：
+
+```bash
+scripts/ff.sh deliver output/a_final.mp4 youtube shorts reels
+```
+
 ### 燒錄字幕
 
 ```bash
@@ -263,7 +303,7 @@ brew install auto-editor               # 安裝執行檔（macOS）
 
 ### 2. ffmpeg-skill：讓 AI 助理熟悉 ffmpeg 指令
 
-一次安裝到 Claude Code、Cursor、Codex：
+本專案已用 `scripts/ff.sh` 包裝，並會安裝到本專案的 `.claude/skills/`。若想讓所有專案都能用，可一次安裝到 Claude Code、Cursor、Codex：
 
 ```bash
 npx ffmpeg-skill --all

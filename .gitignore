@@ -27,3 +27,6 @@ motion/.hyperframes/
 
 # MakeMyClip 工作資料夾（時間軸、工作檔）
 .makemyclip/
+
+# ffmpeg-skill（由 scripts/ff.sh install 安裝）
+.claude/skills/ffmpeg-skill/
