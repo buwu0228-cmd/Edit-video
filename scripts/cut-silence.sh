@@ -17,7 +17,7 @@
 #   scripts/cut-silence.sh -p input/a.mp4
 set -euo pipefail
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 1; }
 
 threshold="4%"; margin="0.2s"; export_to=""; speed=""; preview=0; out=""
 while getopts "t:m:e:s:po:h" opt; do

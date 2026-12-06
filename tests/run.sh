@@ -2,7 +2,7 @@
 # 端對端測試：用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出
 #
 # 用法：tests/run.sh [群組…]
-#   群組：basic subtitles silence motion ff clip pipeline（不指定則全部執行）
+#   群組：basic denoise subtitles silence motion ff clip pipeline（不指定則全部執行）
 #   例：tests/run.sh basic subtitles
 #
 # 需要先執行 scripts/setup.sh。字幕測試使用 tests/mock 的假 Whisper，不會下載模型。
@@ -22,6 +22,7 @@ pass=0; fail=0; failed=()
 dur() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1"; }
 size() { ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$1"; }
 has_audio() { [ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$1")" ]; }
+video_md5() { ffmpeg -v error -i "$1" -map 0:v -c copy -f md5 - 2>/dev/null; }
 frame_md5() { ffmpeg -v error -ss "$2" -i "$1" -frames:v 1 -f md5 - 2>/dev/null; }
 fail_with() { echo "    $*" >&2; return 1; }
 expect_file() { [ -s "$1" ] || fail_with "找不到輸出檔：$1"; }
@@ -31,6 +32,15 @@ expect_near() { # 實際值 預期值 容許誤差 說明
     || fail_with "預期 $2 ± $3，實際 $1${4:+（$4）}"
 }
 expect_contains() { grep -q -- "$2" "$1" || fail_with "$1 裡沒有「$2」"; }
+rms() { # 檔案 開始秒 長度 → 音量 RMS（dB）
+  ffmpeg -v error -ss "$2" -t "$3" -i "$1" \
+    -af astats=metadata=1:reset=0,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=- -f null - \
+    | tail -1 | cut -d= -f2
+}
+expect_quieter() { # 原檔 新檔 至少降低的 dB（量 3.5～5.5 秒的純雜音段）
+  awk -v a="$(rms "$1" 3.5 2)" -v b="$(rms "$2" 3.5 2)" -v n="$3" 'BEGIN{printf "雜音 %.1f → %.1f dB\n", a, b; exit !(a-b>=n)}' \
+    || fail_with "雜音降低不到 $3 dB"
+}
 expect_differs() { [ "$(frame_md5 "$1" "$3")" != "$(frame_md5 "$2" "$3")" ] || fail_with "$1 和 $2 在第 $3 秒的畫面相同"; }
 
 run() { # 名稱 函式
@@ -50,6 +60,10 @@ ffmpeg -v error -y -f lavfi -i testsrc2=s=1280x720:r=30:d=9 \
 # b.mp4：640x360、4 秒、有聲音
 ffmpeg -v error -y -f lavfi -i testsrc=s=640x360:r=30:d=4 -f lavfi -i "sine=f=330:d=4" \
   -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac "$T/b.mp4"
+# noisy.mp4：a.mp4 的聲音（音量減半）加上粉紅雜音；3～6 秒只有雜音
+ffmpeg -v error -y -i "$T/a.mp4" -f lavfi -i "anoisesrc=c=pink:a=0.05:d=9" \
+  -filter_complex "[0:a]volume=0.5[s];[s][1:a]amix=inputs=2:normalize=0[a]" \
+  -map 0:v -map "[a]" -c:v copy -c:a aac "$T/noisy.mp4"
 cat > "$T/a.srt" <<'EOF'
 1
 00:00:01,000 --> 00:00:04,000
@@ -79,6 +93,17 @@ t_burn() {
   scripts/burn-subs.sh "$T/a.mp4" "$T/a.srt" "$T/sub.mp4"
   expect_differs "$T/a.mp4" "$T/sub.mp4" 2
 }
+
+# ── denoise：降噪 ──
+t_denoise() { # 強度 至少降低的 dB
+  scripts/denoise.sh -l "$1" -o "$T/dn_$1.mp4" "$T/noisy.mp4"
+  expect_quieter "$T/noisy.mp4" "$T/dn_$1.mp4" "$2"
+  expect_near "$(dur "$T/dn_$1.mp4")" 9 0.05
+  [ "$(video_md5 "$T/noisy.mp4")" = "$(video_md5 "$T/dn_$1.mp4")" ] || fail_with "影像串流應直接複製、不重新編碼"
+}
+t_denoise_light() { t_denoise light 4; }
+t_denoise_medium() { t_denoise medium 6; }
+t_denoise_strong() { t_denoise strong 10; }
 
 # ── subtitles：Whisper 字幕（假模型） ──
 t_transcribe() {
@@ -178,18 +203,21 @@ t_pipeline() {
 }
 t_pipeline_srt() {
   sed 's/歡迎收看/校對過的/' "$T/pipe/subtitles.srt" > "$T/fixed.srt"
-  scripts/pipeline.sh "$T/a.mp4" -o "$T/pipe2" --srt "$T/fixed.srt" --no-deliver
+  scripts/pipeline.sh "$T/noisy.mp4" -o "$T/pipe2" --denoise --srt "$T/fixed.srt" --no-deliver
+  expect_file "$T/pipe2/work/00_denoise.mp4"
   expect_contains "$T/pipe2/subtitles.srt" "校對過的"
   expect_near "$(dur "$T/pipe2/final.mp4")" 6.4 0.3
 }
 
 # ── 執行 ──
-groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic subtitles silence motion ff clip pipeline)
+groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise subtitles silence motion ff clip pipeline)
 for g in "${groups[@]}"; do
   echo; echo "[$g]"
   case "$g" in
     basic) run "trim.sh 裁剪" t_trim; run "concat.sh 拼接" t_concat; run "vertical.sh 轉直式" t_vertical
            run "volume.sh 調音量" t_volume; run "burn-subs.sh 燒錄字幕" t_burn ;;
+    denoise) run "denoise.sh light" t_denoise_light; run "denoise.sh medium" t_denoise_medium
+             run "denoise.sh strong" t_denoise_strong ;;
     subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
     silence) run "cut-silence.sh 剪靜音" t_cut_silence; run "cut-silence.sh 靜音加速" t_cut_silence_speed
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;
@@ -197,7 +225,7 @@ for g in "${groups[@]}"; do
             run "motion.sh 人名條（透明）＋疊加" t_motion_lower_third; run "motion.sh 片尾＋片頭片尾拼接" t_motion_bookend ;;
     ff) run "ff.sh probe" t_ff_probe; run "ff.sh deliver youtube＋shorts" t_ff_deliver; run "ff.sh check 偵測不合規格" t_ff_check_fail ;;
     clip) run "clip.sh clean 直式＋音量" t_clip_clean; run "clip.sh clean 匯出 FCPXML" t_clip_fcpxml ;;
-    pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 使用校對過的字幕" t_pipeline_srt ;;
+    pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 降噪＋校對過的字幕" t_pipeline_srt ;;
     *) echo "不認得的群組：$g" >&2; exit 2 ;;
   esac
 done

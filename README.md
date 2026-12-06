@@ -17,6 +17,7 @@ edit-video/
 │   ├── vertical.sh     # 轉直式 9:16（模糊背景）
 │   ├── volume.sh       # 調整音量
 │   ├── cut-silence.sh  # Auto-Editor 自動剪掉靜音
+│   ├── denoise.sh      # 去除聲音雜音
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
@@ -72,7 +73,7 @@ scripts/setup.sh --no-system          # 不用 brew／apt，只建 Python 環境
 ### 一鍵完整流程
 
 ```bash
-scripts/pipeline.sh input/talk.mp4 \
+scripts/pipeline.sh input/talk.mp4 --denoise \
   --title "三分鐘學會剪片" --subtitle "新手入門第一集" \
   --name "林小美" --role "主持人" \
   --end-card --platforms youtube,shorts,reels --blur
@@ -82,6 +83,7 @@ scripts/pipeline.sh input/talk.mp4 \
 
 | 步驟 | 工具 | 開關 |
 | --- | --- | --- |
+| 0. 去除雜音 | ffmpeg-skill | 有給 `--denoise` 才做；可指定 `light`／`medium`（預設）／`strong` |
 | 1. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整 |
 | 2. 自動字幕並燒錄 | Whisper | 預設執行；`--no-subs` 關閉，`--model`、`--language` 調整 |
 | 3. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
@@ -126,6 +128,24 @@ scripts/vertical.sh input/a.mp4
 ```bash
 scripts/volume.sh input/a.mp4 1.5   # 1.5 倍；0.5 為減半
 ```
+
+### 去除雜音
+
+去除底噪、嘶聲、冷氣聲等聲音雜音，畫面直接複製、不重新編碼：
+
+```bash
+scripts/denoise.sh input/talk.mp4                 # 預設 medium → output/talk_denoise.mp4
+scripts/denoise.sh -l light input/talk.mp4        # 雜音不多時，只做頻譜降噪，聲音不變
+scripts/denoise.sh -l strong input/talk.mp4       # 雜音很明顯時，可能聽起來有點悶
+```
+
+| 強度 | 做法 | 測試音檔的雜音降低 |
+| --- | --- | --- |
+| `light` | 頻譜降噪（FFmpeg afftdn） | 約 6 dB |
+| `medium` | 人聲處理：濾除低頻、去齒音、降噪、輕度壓縮 | 約 14 dB（語音也會稍微變大聲） |
+| `strong` | medium 再做一次頻譜降噪 | 約 18 dB |
+
+上表是用合成雜音量測的結果，實際效果依錄音而定，建議先試 `medium`。在一鍵流程中，降噪會在剪靜音和聽寫之前進行，字幕辨識也會更準。
 
 ### 自動剪掉靜音（Auto-Editor）
 
@@ -360,7 +380,7 @@ npx skills add MakeMyClip/editor
 
 ```bash
 tests/run.sh                    # 全部測試（約 3 分鐘）
-tests/run.sh basic subtitles    # 只跑指定群組：basic subtitles silence motion ff clip pipeline
+tests/run.sh basic subtitles    # 只跑指定群組：basic denoise subtitles silence motion ff clip pipeline
 ```
 
 測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。執行前請先跑過 `scripts/setup.sh`。
@@ -369,7 +389,7 @@ tests/run.sh basic subtitles    # 只跑指定群組：basic subtitles silence m
 
 - **語法檢查**：`bash -n`、ShellCheck、Python 編譯檢查
 - **Ubuntu**：執行 `scripts/setup.sh` 後跑全部測試
-- **macOS**：執行 `scripts/setup.sh` 後跑 basic、subtitles、silence、ff 測試，確認 Homebrew 安裝流程正常
+- **macOS**：執行 `scripts/setup.sh` 後跑 basic、denoise、subtitles、silence、ff 測試，確認 Homebrew 安裝流程正常
 
 也可以在 GitHub 的 Actions 頁面手動執行（Run workflow）。
 

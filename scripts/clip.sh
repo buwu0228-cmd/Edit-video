@@ -39,7 +39,7 @@ if [ -z "${MAKEMYCLIP_WHISPER_MODEL:-}" ]; then
   for m in "$ROOT"/models/ggml-*.bin; do [ -f "$m" ] && export MAKEMYCLIP_WHISPER_MODEL="$m" && break; done
 fi
 
-usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 1; }
 die() { echo "錯誤：$*" >&2; exit 1; }
 
 command -v node >/dev/null || die "需要 Node.js（MakeMyClip 需要 Node 24 以上）"

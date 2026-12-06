@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# 一鍵完整流程：剪靜音 → 自動字幕 → 人名條 → 片頭／片尾 → 各平台輸出與規格檢查
+# 一鍵完整流程：降噪 → 剪靜音 → 自動字幕 → 人名條 → 片頭／片尾 → 各平台輸出與規格檢查
 #
 # 用法：pipeline.sh <影片> [選項]
 #
+# 降噪（ffmpeg-skill）
+#   --denoise [強度]         去除聲音雜音，強度 light / medium（預設）/ strong
 # 剪靜音（Auto-Editor）
 #   --no-cut                 不剪靜音
 #   --threshold 門檻         多小聲算靜音，例如 4%（預設）
@@ -39,7 +41,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 VENV="$(cd "$(dirname "$0")/.." && pwd)/.venv"
 if [ -x "$VENV/bin/python" ]; then PY="${PYTHON:-$VENV/bin/python}"; else PY="${PYTHON:-python3}"; fi
 
-usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 1; }
 die() { echo "錯誤：$*" >&2; exit 1; }
 step() { echo; echo "━━ $* ━━" >&2; }
 
@@ -48,6 +50,7 @@ case "$1" in -h|--help) usage ;; esac
 in="$1"; shift
 [ -f "$in" ] || die "找不到檔案：$in"
 
+denoise=""
 cut=1 threshold="4%" margin="0.2s"
 subs=1 model="small" language="zh" srt=""
 name="" role="" name_at=2
@@ -55,6 +58,8 @@ title="" subtitle="" end_card=0 headline="" cta="" accent=""
 platforms="youtube" fit="pad" blur=0 deliver=1 outdir=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --denoise)
+      if [ $# -ge 2 ] && [[ "$2" =~ ^(light|medium|strong)$ ]]; then denoise="$2"; shift 2; else denoise="medium"; shift; fi ;;
     --no-cut) cut=0; shift ;;
     --threshold) threshold="$2"; shift 2 ;;
     --margin) margin="$2"; shift 2 ;;
@@ -95,6 +100,13 @@ cur="$in"
 start=$(date +%s)
 echo "輸入：$in" >&2
 echo "輸出資料夾：$outdir" >&2
+
+# 0. 降噪（放在聽寫之前，字幕辨識會更準）
+if [ -n "$denoise" ]; then
+  step "0. 降噪（${denoise}）"
+  "$DIR/denoise.sh" -l "$denoise" -o "$work/00_denoise.mp4" "$cur" >&2
+  cur="$work/00_denoise.mp4"
+fi
 
 # 1. 剪靜音
 if [ "$cut" -eq 1 ]; then
