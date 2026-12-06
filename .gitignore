@@ -1,0 +1,21 @@
+# 影片與音訊素材（太大，不進版控）
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.m4a
+*.mp3
+*.wav
+
+# 輸出與暫存
+output/*
+!output/.gitkeep
+input/*
+!input/.gitkeep
+*.tmp
+concat_list.txt
+
+# 系統檔
+.DS_Store
+Thumbs.db
