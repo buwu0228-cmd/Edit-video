@@ -20,7 +20,8 @@ edit-video/
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
 │   ├── motion.sh       # HyperFrames 片頭／人名條／片尾
 │   ├── clip.sh         # MakeMyClip Editor 一鍵整理口說影片
-│   └── ff.sh           # ffmpeg-skill 平台輸出、規格檢查、41 個工具
+│   ├── ff.sh           # ffmpeg-skill 平台輸出、規格檢查、41 個工具
+│   └── pipeline.sh     # 一鍵跑完整個流程
 ├── motion/             # HyperFrames 專案
 │   ├── index.html          # 預覽用（依序播放三個模板）
 │   ├── compositions/       # intro / lower-third / end-card 模板
@@ -57,6 +58,40 @@ pip install -r requirements.txt
 ## 使用方式
 
 所有腳本都在專案根目錄執行。不指定輸出路徑時，結果會存到 `output/`。
+
+### 一鍵完整流程
+
+```bash
+scripts/pipeline.sh input/talk.mp4 \
+  --title "三分鐘學會剪片" --subtitle "新手入門第一集" \
+  --name "林小美" --role "主持人" \
+  --end-card --platforms youtube,shorts,reels --blur
+```
+
+依序執行（每一步都可以關掉）：
+
+| 步驟 | 工具 | 開關 |
+| --- | --- | --- |
+| 1. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整 |
+| 2. 自動字幕並燒錄 | Whisper | 預設執行；`--no-subs` 關閉，`--model`、`--language` 調整 |
+| 3. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
+| 4. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
+| 5. 平台輸出與規格檢查 | ffmpeg-skill | `--platforms`（預設 `youtube`）、`--fit`、`--blur`；`--no-deliver` 跳過 |
+
+`--accent "#2f80ed"` 可統一人名條、片頭、片尾的主色。結果放在 `output/<檔名>/`：
+
+```
+output/talk/
+├── final.mp4                 # 成品
+├── final_youtube.mp4         # 各平台版本（音量已標準化）
+├── final_youtube_check.txt   # 規格檢查報告
+├── subtitles.srt             # 自動產生的字幕，可校對
+└── work/                     # 中間檔，確認後可刪除
+```
+
+**校對字幕後重跑**：修改 `output/talk/subtitles.srt`，再加上 `--srt output/talk/subtitles.srt` 重新執行。這次會跳過聽寫、直接用你改好的字幕（剪靜音的結果每次都一樣，所以時間會對齊）。
+
+完整選項：`scripts/pipeline.sh --help`。以下是每個步驟的個別腳本。
 
 ### 裁剪
 
@@ -136,17 +171,7 @@ scripts/motion.sh preview
 
 想改設計，直接編輯 `motion/compositions/*.html`：版面用 CSS，動畫寫在 GSAP timeline 裡。也可以安裝下方的 HyperFrames skill，讓 AI 助理幫你改或新增模板。
 
-完整流程範例：
-
-```bash
-scripts/cut-silence.sh input/a.mp4                       # 1. 剪掉靜音
-scripts/auto-subtitle.sh output/a_cut.mp4                # 2. 自動字幕
-scripts/motion.sh lower-third --name "林小美" --role "主持人"
-scripts/motion.sh overlay output/a_cut_sub.mp4 output/lower-third.mov --at 2   # 3. 人名條
-scripts/motion.sh intro --title "本集主題"
-scripts/motion.sh end-card
-scripts/motion.sh bookend output/a_cut_sub_overlay.mp4 --intro output/intro.mp4 --end output/end-card.mp4   # 4. 片頭片尾
-```
+想一次跑完剪靜音、字幕、人名條、片頭片尾和平台輸出，請用上面的 `scripts/pipeline.sh`。
 
 ### 整理口說影片（MakeMyClip Editor）
 
@@ -230,11 +255,7 @@ scripts/ff.sh fit input/a.mp4 --duration 60 --method speed   # 調整成剛好 6
 scripts/ff.sh scenes input/a.mp4                        # 偵測場景切換
 ```
 
-建議在完整流程的最後一步使用：
-
-```bash
-scripts/ff.sh deliver output/a_final.mp4 youtube shorts reels
-```
+`scripts/pipeline.sh` 的最後一步就是 `deliver`。
 
 ### 燒錄字幕
 

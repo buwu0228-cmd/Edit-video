@@ -41,7 +41,7 @@ if ! command -v "$AE" >/dev/null 2>&1; then
   exit 1
 fi
 
-args=("$in" --edit "audio:threshold=${threshold}" --margin "$margin" --no-open)
+args=("$in" --edit "audio:threshold=${threshold}" --margin "$margin" --no-open --progress "${AE_PROGRESS:-modern}")
 [ -n "$speed" ] && args+=(--when-silent "speed:${speed}")
 
 if [ "$preview" -eq 1 ]; then
