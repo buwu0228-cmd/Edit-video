@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# 一鍵自動字幕：Whisper 聽寫 → 產生 SRT → 燒錄進影片
+# auto-subtitle.sh <輸入影片> [模型] [輸出]
+# 例：scripts/auto-subtitle.sh input/a.mp4 medium
+# 想先校對字幕再燒錄，請分開執行 transcribe.py 與 burn-subs.sh
+set -euo pipefail
+in="$1"
+model="${2:-small}"
+name="$(basename "${in%.*}")"
+srt="subtitles/${name}.srt"
+out="${3:-output/${name}_sub.mp4}"
+dir="$(cd "$(dirname "$0")" && pwd)"
+PY="${PYTHON:-python3}"
+
+"$PY" "$dir/transcribe.py" "$in" --model "$model" --out "$srt"
+"$dir/burn-subs.sh" "$in" "$srt" "$out"

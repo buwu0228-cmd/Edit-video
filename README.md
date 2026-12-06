@@ -1,6 +1,6 @@
 # Edit-video
 
-用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕。
+用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕。
 
 ## 專案結構
 
@@ -14,7 +14,10 @@ edit-video/
 │   ├── concat.sh       # 拼接多支影片
 │   ├── vertical.sh     # 轉直式 9:16（模糊背景）
 │   ├── volume.sh       # 調整音量
-│   └── burn-subs.sh    # 燒錄字幕
+│   ├── burn-subs.sh    # 燒錄字幕
+│   ├── transcribe.py   # Whisper 自動聽寫 → SRT
+│   └── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
+├── requirements.txt    # Python 套件（faster-whisper、opencc）
 ├── .gitignore
 └── README.md
 ```
@@ -23,6 +26,7 @@ edit-video/
 
 - ffmpeg（建議 4.4 以上，需含 libx264、libass）
 - 燒錄中文字幕需安裝中文字型，例如 Noto Sans CJK TC
+- 自動字幕需 Python 3.9 以上，並安裝 `requirements.txt` 中的套件
 
 安裝方式：
 
@@ -32,6 +36,11 @@ brew install ffmpeg
 
 # Ubuntu / Debian
 sudo apt install ffmpeg fonts-noto-cjk
+```
+
+```bash
+# 自動字幕用的 Python 套件（建議在虛擬環境中安裝）
+pip install -r requirements.txt
 ```
 
 ## 使用方式
@@ -68,6 +77,34 @@ scripts/volume.sh input/a.mp4 1.5   # 1.5 倍；0.5 為減半
 scripts/burn-subs.sh input/a.mp4 subtitles/a.srt
 FONT="PingFang TC" scripts/burn-subs.sh input/a.mp4 subtitles/a.srt   # 指定字型
 ```
+
+### Whisper 自動產生字幕
+
+只產生 SRT（可先校對再燒錄）：
+
+```bash
+python3 scripts/transcribe.py input/a.mp4
+```
+
+字幕會存到 `subtitles/a.srt`。常用選項：
+
+| 選項 | 說明 | 預設 |
+| --- | --- | --- |
+| `--model` | `tiny` / `base` / `small` / `medium` / `large-v3`，越大越準但越慢 | `small` |
+| `--language` | 語言代碼，`auto` 為自動偵測 | `zh` |
+| `--max-chars` | 每行最多字數，`0` 為不換行 | `18` |
+| `--no-traditional` | 不要轉成繁體中文 | 預設會轉繁體 |
+| `--device` | `cpu` / `cuda` / `auto` | `auto` |
+| `--out` | 輸出路徑 | `subtitles/<檔名>.srt` |
+
+一鍵完成聽寫和燒錄：
+
+```bash
+scripts/auto-subtitle.sh input/a.mp4          # 預設 small 模型
+scripts/auto-subtitle.sh input/a.mp4 medium   # 改用 medium 模型
+```
+
+第一次使用某個模型時會從 Hugging Face 自動下載（small 約 500 MB）。Whisper 的中文輸出常是簡體，腳本會用 OpenCC 自動轉成台灣繁體用語。
 
 ## SRT 字幕格式範例
 
