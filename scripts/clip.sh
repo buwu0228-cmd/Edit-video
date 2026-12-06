@@ -34,6 +34,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="0.6.2"
 export MAKEMYCLIP_WORKSPACE="${MAKEMYCLIP_WORKSPACE:-$ROOT/.makemyclip}"
+# 沒有指定 whisper.cpp 模型時，使用 setup.sh 下載到 models/ 的模型
+if [ -z "${MAKEMYCLIP_WHISPER_MODEL:-}" ]; then
+  for m in "$ROOT"/models/ggml-*.bin; do [ -f "$m" ] && export MAKEMYCLIP_WHISPER_MODEL="$m" && break; done
+fi
 
 usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 die() { echo "錯誤：$*" >&2; exit 1; }
@@ -94,7 +98,7 @@ case "$cmd" in
     esac
     [ -z "$vertical" ] || [ "$format" = mp4 ] || die "轉直式之後只能匯出 mp4"
     if [ $((captions + retakes)) -gt 0 ] && [ -z "${MAKEMYCLIP_WHISPER_MODEL:-}" ]; then
-      die "字幕與剪重複句需要 whisper.cpp 模型，請設定 MAKEMYCLIP_WHISPER_MODEL（見 README）"
+      die "字幕與剪重複句需要 whisper.cpp 模型：執行 scripts/setup.sh --whisper-cpp，或設定 MAKEMYCLIP_WHISPER_MODEL（見 README）"
     fi
     out="${out:-output/$(basename "${in%.*}")_clean.${ext}}"
     case "$out" in /*) ;; *) out="$PWD/$out" ;; esac

@@ -10,7 +10,9 @@ name="$(basename "${in%.*}")"
 srt="subtitles/${name}.srt"
 out="${3:-output/${name}_sub.mp4}"
 dir="$(cd "$(dirname "$0")" && pwd)"
-PY="${PYTHON:-python3}"
+# 優先使用 setup.sh 建立的 .venv
+VENV="$(cd "$(dirname "$0")/.." && pwd)/.venv"
+if [ -x "$VENV/bin/python" ]; then PY="${PYTHON:-$VENV/bin/python}"; else PY="${PYTHON:-python3}"; fi
 
 "$PY" "$dir/transcribe.py" "$in" --model "$model" --out "$srt"
 "$dir/burn-subs.sh" "$in" "$srt" "$out"

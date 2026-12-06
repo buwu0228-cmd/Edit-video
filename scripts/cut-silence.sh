@@ -35,9 +35,11 @@ shift $((OPTIND - 1))
 [ $# -eq 1 ] || usage
 in="$1"
 
-AE="${AUTO_EDITOR:-auto-editor}"
+# 優先使用 setup.sh 建立的 .venv
+VENV="$(cd "$(dirname "$0")/.." && pwd)/.venv"
+if [ -x "$VENV/bin/auto-editor" ]; then AE="${AUTO_EDITOR:-$VENV/bin/auto-editor}"; else AE="${AUTO_EDITOR:-auto-editor}"; fi
 if ! command -v "$AE" >/dev/null 2>&1; then
-  echo "找不到 auto-editor，請先安裝：pip install auto-editor（或 brew install auto-editor）" >&2
+  echo "找不到 auto-editor，請先執行：scripts/setup.sh（或 pip install auto-editor）" >&2
   exit 1
 fi
 

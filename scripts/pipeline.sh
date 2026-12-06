@@ -35,7 +35,9 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-PY="${PYTHON:-python3}"
+# 優先使用 setup.sh 建立的 .venv
+VENV="$(cd "$(dirname "$0")/.." && pwd)/.venv"
+if [ -x "$VENV/bin/python" ]; then PY="${PYTHON:-$VENV/bin/python}"; else PY="${PYTHON:-python3}"; fi
 
 usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 die() { echo "錯誤：$*" >&2; exit 1; }

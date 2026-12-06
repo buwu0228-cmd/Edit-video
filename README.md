@@ -21,7 +21,8 @@ edit-video/
 │   ├── motion.sh       # HyperFrames 片頭／人名條／片尾
 │   ├── clip.sh         # MakeMyClip Editor 一鍵整理口說影片
 │   ├── ff.sh           # ffmpeg-skill 平台輸出、規格檢查、41 個工具
-│   └── pipeline.sh     # 一鍵跑完整個流程
+│   ├── pipeline.sh     # 一鍵跑完整個流程
+│   └── setup.sh        # 一鍵安裝所有依賴
 ├── motion/             # HyperFrames 專案
 │   ├── index.html          # 預覽用（依序播放三個模板）
 │   ├── compositions/       # intro / lower-third / end-card 模板
@@ -31,29 +32,32 @@ edit-video/
 └── README.md
 ```
 
-## 需求
-
-- ffmpeg（建議 4.4 以上，需含 libx264、libass）
-- 燒錄中文字幕需安裝中文字型，例如 Noto Sans CJK TC
-- 動態設計需 Node.js 22.19 以上與 Chrome（第一次渲染時 HyperFrames 會自動處理）
-- ffmpeg-skill 需 Python 3.10 以上，安裝時需要 Node.js 16 以上
-- MakeMyClip Editor 需 Node.js 24 以上（版本不夠時腳本會透過 npx 暫時使用 Node 24）
-- 自動字幕與剪靜音需 Python 3.9 以上，並安裝 `requirements.txt` 中的套件（Auto-Editor 也可用 `brew install auto-editor` 安裝）
-
-安裝方式：
+## 安裝
 
 ```bash
-# macOS
-brew install ffmpeg
-
-# Ubuntu / Debian
-sudo apt install ffmpeg fonts-noto-cjk
+git clone https://github.com/buwu0228-cmd/Edit-video.git
+cd Edit-video
+scripts/setup.sh
 ```
+
+`setup.sh` 會安裝所有依賴，最後列出檢查結果：
+
+| 類別 | 內容 |
+| --- | --- |
+| 系統套件 | ffmpeg、Python 3、Noto Sans CJK 中文字型（macOS 用 Homebrew 並另外安裝 Node.js；Ubuntu／Debian 用 apt） |
+| Python | 在專案內建立 `.venv`，安裝 faster-whisper、opencc、auto-editor；各腳本會自動使用它 |
+| Node 工具 | HyperFrames 渲染用的 Chrome、ffmpeg-skill（裝到 `.claude/skills/`） |
 
 ```bash
-# 自動字幕與剪靜音用的 Python 套件（建議在虛擬環境中安裝）
-pip install -r requirements.txt
+scripts/setup.sh --check              # 只檢查安裝狀態
+scripts/setup.sh --prefetch           # 順便下載 Whisper 字幕模型（small，約 500 MB）
+scripts/setup.sh --whisper-cpp        # 另外安裝 whisper.cpp 與模型（MakeMyClip 的字幕功能才需要）
+scripts/setup.sh --no-system          # 不用 brew／apt，只建 Python 環境與 Node 工具
 ```
+
+**Node.js**：HyperFrames 需要 22.19 以上。在 Linux 上腳本不會自動安裝 Node.js，請用 [nvm](https://github.com/nvm-sh/nvm) 安裝（`nvm install 24`）。MakeMyClip 需要 Node 24，版本不夠時 `scripts/clip.sh` 會透過 npx 暫時使用 Node 24。
+
+其他系統（例如 Windows）請在 WSL 中執行，或依 `scripts/setup.sh --check` 的結果手動安裝缺少的項目。
 
 ## 使用方式
 

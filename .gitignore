@@ -30,3 +30,7 @@ motion/.hyperframes/
 
 # ffmpeg-skill（由 scripts/ff.sh install 安裝）
 .claude/skills/ffmpeg-skill/
+
+# setup.sh 建立的 Python 環境與下載的模型
+.venv/
+models/

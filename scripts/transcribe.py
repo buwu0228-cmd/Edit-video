@@ -42,7 +42,7 @@ def main() -> int:
     try:
         from faster_whisper import WhisperModel
     except ImportError:
-        print("缺少 faster-whisper，請先執行：pip install -r requirements.txt", file=sys.stderr)
+        print("缺少 faster-whisper，請先執行：scripts/setup.sh（或 pip install -r requirements.txt）", file=sys.stderr)
         return 1
 
     src = Path(args.input)
