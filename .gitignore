@@ -34,3 +34,6 @@ motion/.hyperframes/
 # setup.sh 建立的 Python 環境與下載的模型
 .venv/
 models/
+
+# Python 快取
+__pycache__/
