@@ -120,7 +120,7 @@ case "$cmd" in
       echo "▶ 剪掉靜音" >&2
       sens=(); [ -n "$sensitivity" ] && sens=(--sensitivity "$sensitivity")
       for c in $(media_clips); do
-        removed="$(clip timeline silence "$c" "${sens[@]}" | json_get 'removedSec ?? 0')"
+        removed="$(clip timeline silence "$c" ${sens[@]+"${sens[@]}"} | json_get 'removedSec ?? 0')"
         echo "  $c：剪掉 ${removed} 秒" >&2
       done
     fi
@@ -131,7 +131,7 @@ case "$cmd" in
     if [ -n "$vertical" ]; then
       echo "▶ 轉成 $vertical" >&2
       xo=(); [ -n "$x" ] && xo=(--x "$x")
-      clip timeline reframe "$vertical" "${xo[@]}" >/dev/null
+      clip timeline reframe "$vertical" ${xo[@]+"${xo[@]}"} >/dev/null
     fi
     if [ -n "$loudness" ]; then
       echo "▶ 音量標準化到 $loudness LUFS" >&2

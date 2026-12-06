@@ -1,5 +1,7 @@
 # Edit-video
 
+[![測試](https://github.com/buwu0228-cmd/Edit-video/actions/workflows/test.yml/badge.svg)](https://github.com/buwu0228-cmd/Edit-video/actions/workflows/test.yml)
+
 用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音，用 HyperFrames 製作片頭、人名條、片尾等動態設計，用 MakeMyClip Editor 以時間軸方式整理口說影片，以及用 ffmpeg-skill 輸出各平台規格並自動檢查。
 
 ## 專案結構
@@ -23,6 +25,10 @@ edit-video/
 │   ├── ff.sh           # ffmpeg-skill 平台輸出、規格檢查、41 個工具
 │   ├── pipeline.sh     # 一鍵跑完整個流程
 │   └── setup.sh        # 一鍵安裝所有依賴
+├── tests/
+│   ├── run.sh          # 端對端測試
+│   └── mock/           # 測試用的假 Whisper
+├── .github/workflows/test.yml   # GitHub Actions 自動測試
 ├── motion/             # HyperFrames 專案
 │   ├── index.html          # 預覽用（依序播放三個模板）
 │   ├── compositions/       # intro / lower-third / end-card 模板
@@ -349,6 +355,23 @@ npx skills add heygen-com/hyperframes
 ```bash
 npx skills add MakeMyClip/editor
 ```
+
+## 測試
+
+```bash
+tests/run.sh                    # 全部測試（約 3 分鐘）
+tests/run.sh basic subtitles    # 只跑指定群組：basic subtitles silence motion ff clip pipeline
+```
+
+測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。執行前請先跑過 `scripts/setup.sh`。
+
+每次推送到 `main` 或開 Pull Request 時，GitHub Actions 會自動：
+
+- **語法檢查**：`bash -n`、ShellCheck、Python 編譯檢查
+- **Ubuntu**：執行 `scripts/setup.sh` 後跑全部測試
+- **macOS**：執行 `scripts/setup.sh` 後跑 basic、subtitles、silence、ff 測試，確認 Homebrew 安裝流程正常
+
+也可以在 GitHub 的 Actions 頁面手動執行（Run workflow）。
 
 ## 備註
 

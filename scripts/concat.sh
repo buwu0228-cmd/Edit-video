@@ -5,7 +5,7 @@ set -euo pipefail
 out="$1"; shift
 list="$(mktemp)"
 trap 'rm -f "$list"' EXIT
-for f in "$@"; do printf "file '%s'\n" "$(realpath "$f")" >> "$list"; done
+for f in "$@"; do printf "file '%s'\n" "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")" >> "$list"; done
 # 重新編碼以容許不同來源的影片拼接
 ffmpeg -y -f concat -safe 0 -i "$list" -c:v libx264 -crf 20 -preset medium -c:a aac -b:a 192k "$out"
 echo "已輸出：$out"

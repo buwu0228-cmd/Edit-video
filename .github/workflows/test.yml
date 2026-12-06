@@ -1,0 +1,73 @@
+name: 測試
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: 語法檢查
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bash 語法
+        run: for f in scripts/*.sh tests/*.sh; do bash -n "$f"; done
+
+      - name: ShellCheck
+        run: shellcheck -S warning scripts/*.sh tests/*.sh
+
+      - name: Python 語法
+        run: python3 -m py_compile scripts/*.py tests/mock/faster_whisper/__init__.py
+
+  test:
+    name: 端對端測試（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            groups: ""                                # 全部測試
+          - os: macos-latest
+            groups: basic subtitles silence ff        # macOS 主要驗證 setup.sh 與基本腳本
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 快取 pip 與 npx 下載
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/Library/Caches/pip
+            ~/.npm
+          key: deps-${{ runner.os }}-${{ hashFiles('requirements.txt', 'scripts/*.sh') }}
+          restore-keys: deps-${{ runner.os }}-
+
+      - name: 安裝依賴（scripts/setup.sh）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: scripts/setup.sh
+
+      - name: 執行測試
+        run: tests/run.sh ${{ matrix.groups }}

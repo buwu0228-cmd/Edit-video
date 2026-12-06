@@ -18,7 +18,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VENV="$ROOT/.venv"
-cd "$ROOT"
+cd "$ROOT" || exit 1
 
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 say()  { printf '\n\033[1m━━ %s ━━\033[0m\n' "$*"; }
@@ -175,7 +175,9 @@ check() {
     row bad ".venv" "未建立（Whisper 字幕、剪靜音需要）"
   fi
 
-  if has fc-list; then
+  if [ "$OS" = Darwin ]; then
+    row ok "CJK font" "macOS 內建 PingFang TC"
+  elif has fc-list; then
     fams="$(fc-list :lang=zh-tw family 2>/dev/null)"
     if grep -qi "noto sans cjk" <<<"$fams"; then
       row ok "CJK font" "Noto Sans CJK"
@@ -184,8 +186,8 @@ check() {
     else
       row bad "CJK font" "沒有合適的繁體中文字型（燒錄字幕會變成方塊或很難看）"
     fi
-  elif [ "$OS" = Darwin ]; then
-    row ok "CJK font" "macOS 內建 PingFang TC"
+  else
+    row bad "CJK font" "無法檢查（沒有 fc-list）"
   fi
 
   if has node; then

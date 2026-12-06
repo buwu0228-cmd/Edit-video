@@ -86,7 +86,8 @@ outdir="${outdir:-output/$base}"
 work="$outdir/work"
 mkdir -p "$work"
 # 字幕檔先複製一份，避免之後被覆寫
-if [ -n "$srt" ] && [ "$(realpath "$srt")" != "$(realpath -m "$outdir/subtitles.srt")" ]; then
+abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+if [ -n "$srt" ] && [ "$(abs "$srt")" != "$(abs "$outdir/subtitles.srt")" ]; then
   cp "$srt" "$outdir/subtitles.srt"
 fi
 
@@ -157,6 +158,6 @@ if [ "$deliver" -eq 1 ]; then
 fi
 
 step "完成（$(( $(date +%s) - start )) 秒）"
-ls -1 "$outdir" | grep -v '^work$' | sed "s|^|  $outdir/|" >&2
+for f in "$outdir"/*; do [ "$(basename "$f")" = work ] || echo "  $f" >&2; done
 echo "（中間檔在 $work/，確認沒問題後可以刪除）" >&2
 exit "$status"
