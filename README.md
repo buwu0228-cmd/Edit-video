@@ -81,6 +81,42 @@ FONT="PingFang TC" scripts/burn-subs.sh input/a.mp4 subtitles/a.srt   # 指定�
 今天要介紹的是……
 ```
 
+## 延伸工具／AI 剪輯 skills
+
+以下工具可搭配 Claude Code、Cursor、Codex 等 AI 編碼助理使用，請在自己的電腦上安裝。
+
+### 1. Auto-Editor：自動剪掉靜音與無效片段
+
+```bash
+npx skills add WyattBlue/auto-editor   # 安裝 skill
+```
+
+```bash
+brew install auto-editor               # 安裝執行檔（macOS）
+```
+
+其他系統的安裝方式請參考 [auto-editor.com/installing](https://auto-editor.com/installing)。
+
+### 2. ffmpeg-skill：讓 AI 助理熟悉 ffmpeg 指令
+
+一次安裝到 Claude Code、Cursor、Codex：
+
+```bash
+npx ffmpeg-skill --all
+```
+
+### 3. HyperFrames：動態設計
+
+```bash
+npx skills add heygen-com/hyperframes
+```
+
+### 4. MakeMyClip Editor
+
+```bash
+npx skills add MakeMyClip/editor
+```
+
 ## 備註
 
 - 影片與音訊檔已在 `.gitignore` 中排除，避免倉庫變得過大。
