@@ -45,6 +45,8 @@ SUDO=""; [ "$(id -u)" -ne 0 ] && has sudo && SUDO="sudo"
 
 node_major() { has node && node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
 node_ok() { has node && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=19)?0:1)'; }
+# ffmpeg 是否含燒錄字幕（libass）與 H.264 編碼（libx264）
+ffmpeg_full() { "${1:-ffmpeg}" -hide_banner -buildconf 2>/dev/null | grep -q libass && "${1:-ffmpeg}" -hide_banner -buildconf 2>/dev/null | grep -q libx264; }
 py_ok() { has python3 && python3 -c 'import sys;sys.exit(0 if sys.version_info>=(3,10) else 1)'; }
 
 # ───────────────────────── 安裝 ─────────────────────────
@@ -60,6 +62,22 @@ install_system() {
     py_ok || pkgs+=(python@3.12)
     node_ok || pkgs+=(node)
     if [ ${#pkgs[@]} -gt 0 ]; then info "brew install ${pkgs[*]}"; brew install "${pkgs[@]}"; else info "ffmpeg、Python、Node.js 都已安裝"; fi
+    # Homebrew 的 ffmpeg 已不含 libass（燒錄字幕需要），改用完整版 ffmpeg-full
+    if ! ffmpeg_full; then
+      info "目前的 ffmpeg 缺少 libass／libx264，改裝 ffmpeg-full"
+      brew install ffmpeg-full || warn "ffmpeg-full 安裝失敗"
+      full="$(brew --prefix ffmpeg-full 2>/dev/null)/bin/ffmpeg"
+      if [ -x "$full" ] && ffmpeg_full "$full" && ! ffmpeg_full; then
+        brew unlink ffmpeg >/dev/null 2>&1 || true
+        brew link --force --overwrite ffmpeg-full >/dev/null 2>&1 || true
+        hash -r
+        if ! ffmpeg_full; then
+          warn "請把 ffmpeg-full 加到 PATH 最前面（加進 ~/.zshrc）："
+          warn "  export PATH=\"$(dirname "$full"):\$PATH\""
+          PATH="$(dirname "$full"):$PATH"; export PATH
+        fi
+      fi
+    fi
     if ! ls ~/Library/Fonts/NotoSansCJK* /Library/Fonts/NotoSansCJK* >/dev/null 2>&1; then
       info "brew install --cask font-noto-sans-cjk-tc"
       brew install --cask font-noto-sans-cjk-tc || warn "中文字型安裝失敗；字幕可改用系統的 PingFang TC（FONT=\"PingFang TC\"）"
@@ -160,8 +178,9 @@ check() {
   if has ffmpeg; then
     v="$(ffmpeg -version | head -1 | awk '{print $3}')"
     cfg="$(ffmpeg -hide_banner -buildconf 2>/dev/null)"
+    hint=""; [ "$OS" = Darwin ] && hint="；請執行 brew install ffmpeg-full"
     miss=""; grep -q libass <<<"$cfg" || miss+=" libass"; grep -q libx264 <<<"$cfg" || miss+=" libx264"
-    [ -z "$miss" ] && row ok ffmpeg "$v" || row bad ffmpeg "${v}，缺少${miss}（字幕或編碼會失敗）"
+    [ -z "$miss" ] && row ok ffmpeg "$v" || row bad ffmpeg "${v}，缺少${miss}（字幕或編碼會失敗${hint}）"
   else row bad ffmpeg "未安裝（所有功能都需要）"; fi
 
   py_ok && row ok Python "$(python3 --version | awk '{print $2}')" || row bad Python "需要 3.10 以上"

@@ -69,5 +69,11 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: scripts/setup.sh
 
+      - name: macOS：讓後續步驟使用 ffmpeg-full
+        if: runner.os == 'macOS'
+        run: |
+          d="$(brew --prefix ffmpeg-full 2>/dev/null)/bin"
+          if [ -x "$d/ffmpeg" ]; then echo "$d" >> "$GITHUB_PATH"; fi
+
       - name: 執行測試
         run: tests/run.sh ${{ matrix.groups }}
