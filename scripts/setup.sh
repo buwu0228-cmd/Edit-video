@@ -9,7 +9,7 @@
 #   --prefetch [模型]    預先下載 faster-whisper 模型（Whisper 字幕用），預設 small
 #
 # 會安裝：
-#   系統   ffmpeg、Python 3、Noto Sans CJK 中文字型（macOS 另含 Node.js）
+#   系統   ffmpeg、Python 3、Noto Sans CJK 中文字型、poppler（PDF 簡報用；macOS 另含 Node.js）
 #   Python 專案內的 .venv：faster-whisper、opencc、auto-editor（requirements.txt）
 #   Node   HyperFrames 渲染用的 Chrome、ffmpeg-skill（裝到 .claude/skills/）
 #
@@ -61,7 +61,8 @@ install_system() {
     has ffmpeg || pkgs+=(ffmpeg)
     py_ok || pkgs+=(python@3.12)
     node_ok || pkgs+=(node)
-    if [ ${#pkgs[@]} -gt 0 ]; then info "brew install ${pkgs[*]}"; brew install "${pkgs[@]}"; else info "ffmpeg、Python、Node.js 都已安裝"; fi
+    has pdftoppm || pkgs+=(poppler)
+    if [ ${#pkgs[@]} -gt 0 ]; then info "brew install ${pkgs[*]}"; brew install "${pkgs[@]}"; else info "ffmpeg、Python、Node.js、poppler 都已安裝"; fi
     # Homebrew 的 ffmpeg 已不含 libass（燒錄字幕需要），改用完整版 ffmpeg-full
     if ! ffmpeg_full; then
       info "目前的 ffmpeg 缺少 libass／libx264，改裝 ffmpeg-full"
@@ -89,11 +90,12 @@ install_system() {
     python3 -m venv --help >/dev/null 2>&1 && python3 -c 'import ensurepip' 2>/dev/null || pkgs+=(python3-venv)
     has fc-list && fc-list :lang=zh-tw family 2>/dev/null | grep -qi "noto sans cjk" || pkgs+=(fonts-noto-cjk)
     has curl || pkgs+=(curl)
+    has pdftoppm || pkgs+=(poppler-utils)
     if [ ${#pkgs[@]} -gt 0 ]; then
       info "apt-get install ${pkgs[*]}"
       $SUDO apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Use-Pty=0 "${pkgs[@]}" >/dev/null || warn "apt 安裝失敗，請手動安裝：${pkgs[*]}"
     else
-      info "ffmpeg、Python、中文字型都已安裝"
+      info "ffmpeg、Python、中文字型、poppler 都已安裝"
     fi
     if ! node_ok; then
       warn "Node.js 需要 22.19 以上（目前：$(has node && node --version || echo 未安裝)）"
@@ -208,6 +210,9 @@ check() {
   else
     row bad "CJK font" "無法檢查（沒有 fc-list）"
   fi
+
+  has pdftoppm && has pdfinfo && row ok poppler "$(pdftoppm -v 2>&1 | head -1 | awk '{print $3}')" \
+    || row bad poppler "未安裝（PDF 簡報需要：brew install poppler／apt install poppler-utils）"
 
   if has node; then
     node_ok && row ok "Node.js" "$(node --version)" || row bad "Node.js" "$(node --version)，HyperFrames 需要 22.19 以上"

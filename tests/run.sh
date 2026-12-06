@@ -2,7 +2,7 @@
 # 端對端測試：用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出
 #
 # 用法：tests/run.sh [群組…]
-#   群組：basic denoise subtitles silence motion ff clip pipeline（不指定則全部執行）
+#   群組：basic denoise slides subtitles silence motion ff clip pipeline（不指定則全部執行）
 #   例：tests/run.sh basic subtitles
 #
 # 需要先執行 scripts/setup.sh。字幕測試使用 tests/mock 的假 Whisper，不會下載模型。
@@ -41,6 +41,12 @@ expect_quieter() { # 原檔 新檔 至少降低的 dB（量 3.5～5.5 秒的純�
   awk -v a="$(rms "$1" 3.5 2)" -v b="$(rms "$2" 3.5 2)" -v n="$3" 'BEGIN{printf "雜音 %.1f → %.1f dB\n", a, b; exit !(a-b>=n)}' \
     || fail_with "雜音降低不到 $3 dB"
 }
+pixel() { ffmpeg -v error -ss "$2" -i "$1" -frames:v 1 -vf "format=rgb24,crop=1:1:$3:$4" -f rawvideo - | od -An -tu1 | xargs; }
+expect_color() { # 檔案 秒 x y "R G B" 說明（每個顏色容許 ±40）
+  local got; got="$(pixel "$1" "$2" "$3" "$4")"
+  awk -v g="$got" -v w="$5" 'BEGIN{split(g,a," ");split(w,b," ");for(i=1;i<=3;i++){d=a[i]-b[i];if(d<0)d=-d;if(d>40)exit 1}}' \
+    || fail_with "第 $2 秒 ($3,$4) 預期 $5（$6），實際 $got"
+}
 expect_differs() { [ "$(frame_md5 "$1" "$3")" != "$(frame_md5 "$2" "$3")" ] || fail_with "$1 和 $2 在第 $3 秒的畫面相同"; }
 
 run() { # 名稱 函式
@@ -64,6 +70,17 @@ ffmpeg -v error -y -f lavfi -i testsrc=s=640x360:r=30:d=4 -f lavfi -i "sine=f=33
 ffmpeg -v error -y -i "$T/a.mp4" -f lavfi -i "anoisesrc=c=pink:a=0.05:d=9" \
   -filter_complex "[0:a]volume=0.5[s];[s][1:a]amix=inputs=2:normalize=0[a]" \
   -map 0:v -map "[a]" -c:v copy -c:a aac "$T/noisy.mp4"
+# gray.mp4：灰色畫面的「講者」、12 秒；slides.pdf：紅、綠、藍三頁
+ffmpeg -v error -y -f lavfi -i color=c=0x808080:s=1280x720:r=30:d=12 -f lavfi -i "sine=f=440:d=12" \
+  -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac "$T/gray.mp4"
+python3 tests/make_pdf.py "$T/slides.pdf" 3
+cat > "$T/times.txt" <<'EOF'
+# 測試時間表
+0:02   1      # 0～2 秒講者全螢幕
+0:05          # 下一頁＝第 2 頁
+7.5    3
+0:10   -      # 回到講者
+EOF
 cat > "$T/a.srt" <<'EOF'
 1
 00:00:01,000 --> 00:00:04,000
@@ -104,6 +121,36 @@ t_denoise() { # 強度 至少降低的 dB
 t_denoise_light() { t_denoise light 4; }
 t_denoise_medium() { t_denoise medium 6; }
 t_denoise_strong() { t_denoise strong 10; }
+
+# ── slides：PDF 簡報子母畫面 ──
+GRAY="128 128 128" RED="255 0 0" GREEN="0 204 0" BLUE="0 0 255"
+t_slides() {
+  .venv/bin/python scripts/slides.py "$T/gray.mp4" "$T/slides.pdf" "$T/times.txt" -o "$T/sl.mp4"
+  expect_eq "$(size "$T/sl.mp4")" 1920x1080
+  expect_near "$(dur "$T/sl.mp4")" 12 0.1
+  has_audio "$T/sl.mp4" || fail_with "應保留聲音"
+  expect_color "$T/sl.mp4" 1   960 250 "$GRAY"  "講者全螢幕"
+  expect_color "$T/sl.mp4" 2.3 960 250 "$RED"   "第 1 頁"
+  expect_color "$T/sl.mp4" 4.8 960 250 "$RED"   "第 1 頁到 5 秒"
+  expect_color "$T/sl.mp4" 5.2 960 250 "$GREEN" "沒寫頁碼＝第 2 頁"
+  expect_color "$T/sl.mp4" 8   960 250 "$BLUE"  "第 3 頁"
+  expect_color "$T/sl.mp4" 11  960 250 "$GRAY"  "回到講者"
+  expect_color "$T/sl.mp4" 3   1700 120 "$GRAY" "右上角講者"
+  expect_color "$T/sl.mp4" 3   200 900 "$RED"   "左下角是投影片"
+}
+t_slides_pip_pos() {
+  .venv/bin/python scripts/slides.py "$T/gray.mp4" "$T/slides.pdf" "$T/times.txt" -o "$T/sl_bl.mp4" --pip-pos bl --pip-size 0.2
+  expect_color "$T/sl_bl.mp4" 3 150 1000 "$GRAY" "左下角講者"
+  expect_color "$T/sl_bl.mp4" 3 1700 120 "$RED"  "右上角是投影片"
+}
+t_slides_errors() {
+  printf '0:05 9\n' > "$T/bad1.txt"
+  if .venv/bin/python scripts/slides.py "$T/gray.mp4" "$T/slides.pdf" "$T/bad1.txt" -o "$T/x.mp4" 2>"$T/err.txt"; then fail_with "頁碼超出應該失敗"; fi
+  expect_contains "$T/err.txt" "第 9 頁不存在"
+  printf '0:05 1\n0:03 2\n' > "$T/bad2.txt"
+  if .venv/bin/python scripts/slides.py "$T/gray.mp4" "$T/slides.pdf" "$T/bad2.txt" -o "$T/x.mp4" 2>"$T/err.txt"; then fail_with "時間倒退應該失敗"; fi
+  expect_contains "$T/err.txt" "必須比上一行晚"
+}
 
 # ── subtitles：Whisper 字幕（假模型） ──
 t_transcribe() {
@@ -201,6 +248,10 @@ t_pipeline() {
   expect_eq "$(size "$T/pipe/final_shorts.mp4")" 1080x1920
   expect_contains "$T/pipe/final_shorts_check.txt" "0 failed"
 }
+t_pipeline_slides() {
+  scripts/pipeline.sh "$T/gray.mp4" -o "$T/pipe3" --slides "$T/slides.pdf" --slide-times "$T/times.txt" --no-cut --no-subs --no-deliver
+  expect_color "$T/pipe3/final.mp4" 5.2 960 250 "$GREEN" "第 2 頁"
+}
 t_pipeline_srt() {
   sed 's/歡迎收看/校對過的/' "$T/pipe/subtitles.srt" > "$T/fixed.srt"
   scripts/pipeline.sh "$T/noisy.mp4" -o "$T/pipe2" --denoise --srt "$T/fixed.srt" --no-deliver
@@ -210,7 +261,7 @@ t_pipeline_srt() {
 }
 
 # ── 執行 ──
-groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise subtitles silence motion ff clip pipeline)
+groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline)
 for g in "${groups[@]}"; do
   echo; echo "[$g]"
   case "$g" in
@@ -218,6 +269,8 @@ for g in "${groups[@]}"; do
            run "volume.sh 調音量" t_volume; run "burn-subs.sh 燒錄字幕" t_burn ;;
     denoise) run "denoise.sh light" t_denoise_light; run "denoise.sh medium" t_denoise_medium
              run "denoise.sh strong" t_denoise_strong ;;
+    slides) run "slides.py 子母畫面與換頁時間" t_slides; run "slides.py 講者位置與大小" t_slides_pip_pos
+            run "slides.py 時間表錯誤檢查" t_slides_errors ;;
     subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
     silence) run "cut-silence.sh 剪靜音" t_cut_silence; run "cut-silence.sh 靜音加速" t_cut_silence_speed
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;
@@ -225,7 +278,8 @@ for g in "${groups[@]}"; do
             run "motion.sh 人名條（透明）＋疊加" t_motion_lower_third; run "motion.sh 片尾＋片頭片尾拼接" t_motion_bookend ;;
     ff) run "ff.sh probe" t_ff_probe; run "ff.sh deliver youtube＋shorts" t_ff_deliver; run "ff.sh check 偵測不合規格" t_ff_check_fail ;;
     clip) run "clip.sh clean 直式＋音量" t_clip_clean; run "clip.sh clean 匯出 FCPXML" t_clip_fcpxml ;;
-    pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 降噪＋校對過的字幕" t_pipeline_srt ;;
+    pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 降噪＋校對過的字幕" t_pipeline_srt
+              run "pipeline.sh 簡報" t_pipeline_slides ;;
     *) echo "不認得的群組：$g" >&2; exit 2 ;;
   esac
 done

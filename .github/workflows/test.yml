@@ -41,7 +41,7 @@ jobs:
           - os: ubuntu-latest
             groups: ""                                # 全部測試
           - os: macos-latest
-            groups: basic denoise subtitles silence ff  # macOS 主要驗證 setup.sh 與基本腳本
+            groups: basic denoise slides subtitles silence ff  # macOS 主要驗證 setup.sh 與基本腳本
     steps:
       - uses: actions/checkout@v5
 

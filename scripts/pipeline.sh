@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# 一鍵完整流程：降噪 → 剪靜音 → 自動字幕 → 人名條 → 片頭／片尾 → 各平台輸出與規格檢查
+# 一鍵完整流程：降噪 → 簡報子母畫面 → 剪靜音 → 自動字幕 → 人名條 → 片頭／片尾 → 各平台輸出與規格檢查
 #
 # 用法：pipeline.sh <影片> [選項]
 #
 # 降噪（ffmpeg-skill）
 #   --denoise [強度]         去除聲音雜音，強度 light / medium（預設）/ strong
+# 簡報子母畫面（有給 --slides 才做）
+#   --slides 簡報.pdf  --slide-times 時間表.txt   格式見 scripts/slides.py --help
+#   --pip-pos tr|tl|br|bl    講者位置，預設 tr（右上，不擋字幕）
+#   --pip-size 比例          講者畫面寬度比例，預設 0.28
 # 剪靜音（Auto-Editor）
 #   --no-cut                 不剪靜音
 #   --threshold 門檻         多小聲算靜音，例如 4%（預設）
@@ -51,6 +55,7 @@ in="$1"; shift
 [ -f "$in" ] || die "找不到檔案：$in"
 
 denoise=""
+slides="" slide_times="" pip_pos="" pip_size=""
 cut=1 threshold="4%" margin="0.2s"
 subs=1 model="small" language="zh" srt=""
 name="" role="" name_at=2
@@ -60,6 +65,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --denoise)
       if [ $# -ge 2 ] && [[ "$2" =~ ^(light|medium|strong)$ ]]; then denoise="$2"; shift 2; else denoise="medium"; shift; fi ;;
+    --slides) slides="$2"; shift 2 ;;
+    --slide-times) slide_times="$2"; shift 2 ;;
+    --pip-pos) pip_pos="$2"; shift 2 ;;
+    --pip-size) pip_size="$2"; shift 2 ;;
     --no-cut) cut=0; shift ;;
     --threshold) threshold="$2"; shift 2 ;;
     --margin) margin="$2"; shift 2 ;;
@@ -85,6 +94,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -z "$srt" ] || [ -f "$srt" ] || die "找不到字幕檔：$srt"
+if [ -n "$slides$slide_times" ]; then
+  [ -n "$slides" ] && [ -n "$slide_times" ] || die "--slides 和 --slide-times 要一起使用"
+  [ -f "$slides" ] || die "找不到簡報：$slides"
+  [ -f "$slide_times" ] || die "找不到時間表：$slide_times"
+fi
 
 base="$(basename "${in%.*}")"
 outdir="${outdir:-output/$base}"
@@ -101,23 +115,31 @@ start=$(date +%s)
 echo "輸入：$in" >&2
 echo "輸出資料夾：$outdir" >&2
 
-# 0. 降噪（放在聽寫之前，字幕辨識會更準）
+# 1. 降噪（放在聽寫之前，字幕辨識會更準）
 if [ -n "$denoise" ]; then
-  step "0. 降噪（${denoise}）"
+  step "1. 降噪（${denoise}）"
   "$DIR/denoise.sh" -l "$denoise" -o "$work/00_denoise.mp4" "$cur" >&2
   cur="$work/00_denoise.mp4"
 fi
 
-# 1. 剪靜音
+# 2. 簡報子母畫面（用原始影片的時間，所以要在剪靜音之前）
+if [ -n "$slides" ]; then
+  step "2. 簡報子母畫面"
+  popts=(); [ -n "$pip_pos" ] && popts+=(--pip-pos "$pip_pos"); [ -n "$pip_size" ] && popts+=(--pip-size "$pip_size")
+  "$PY" "$DIR/slides.py" "$cur" "$slides" "$slide_times" -o "$work/00_slides.mp4" ${popts[@]+"${popts[@]}"} >&2
+  cur="$work/00_slides.mp4"
+fi
+
+# 3. 剪靜音
 if [ "$cut" -eq 1 ]; then
-  step "1. 剪掉靜音（Auto-Editor）"
+  step "3. 剪掉靜音（Auto-Editor）"
   AE_PROGRESS=none "$DIR/cut-silence.sh" -t "$threshold" -m "$margin" -o "$work/01_cut.mp4" "$cur" >&2
   cur="$work/01_cut.mp4"
 fi
 
-# 2. 字幕
+# 4. 字幕
 if [ "$subs" -eq 1 ]; then
-  step "2. 字幕（Whisper）"
+  step "4. 字幕（Whisper）"
   if [ -n "$srt" ]; then
     echo "使用現有字幕：$outdir/subtitles.srt" >&2
   else
@@ -127,17 +149,17 @@ if [ "$subs" -eq 1 ]; then
   cur="$work/02_sub.mp4"
 fi
 
-# 3. 人名條
+# 5. 人名條
 if [ -n "$name" ]; then
-  step "3. 人名條（HyperFrames）"
+  step "5. 人名條（HyperFrames）"
   "$DIR/motion.sh" lower-third --name "$name" --role "$role" --accent "$accent" -o "$work/lower-third.mov" >&2
   "$DIR/motion.sh" overlay "$cur" "$work/lower-third.mov" --at "$name_at" -o "$work/03_name.mp4" 2>&1 | tail -1 >&2
   cur="$work/03_name.mp4"
 fi
 
-# 4. 片頭／片尾
+# 6. 片頭／片尾
 if [ -n "$title" ] || [ "$end_card" -eq 1 ]; then
-  step "4. 片頭／片尾（HyperFrames）"
+  step "6. 片頭／片尾（HyperFrames）"
   bookend=()
   if [ -n "$title" ]; then
     "$DIR/motion.sh" intro --title "$title" --subtitle "$subtitle" --accent "$accent" -o "$work/intro.mp4" >&2
@@ -160,10 +182,10 @@ fi
 echo >&2
 echo "成品：$outdir/final.mp4" >&2
 
-# 5. 平台輸出
+# 7. 平台輸出
 status=0
 if [ "$deliver" -eq 1 ]; then
-  step "5. 平台輸出與規格檢查（ffmpeg-skill）"
+  step "7. 平台輸出與規格檢查（ffmpeg-skill）"
   fitopts=(--fit "$fit"); [ "$blur" -eq 1 ] && fitopts=(--blur)
   IFS=',' read -r -a plats <<< "$platforms"
   "$DIR/ff.sh" deliver "$outdir/final.mp4" "${plats[@]}" "${fitopts[@]}" -d "$outdir" || status=$?

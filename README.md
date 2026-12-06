@@ -18,6 +18,7 @@ edit-video/
 │   ├── volume.sh       # 調整音量
 │   ├── cut-silence.sh  # Auto-Editor 自動剪掉靜音
 │   ├── denoise.sh      # 去除聲音雜音
+│   ├── slides.py       # PDF 簡報＋講者子母畫面
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
@@ -28,6 +29,7 @@ edit-video/
 │   └── setup.sh        # 一鍵安裝所有依賴
 ├── tests/
 │   ├── run.sh          # 端對端測試
+│   ├── make_pdf.py     # 產生測試用 PDF
 │   └── mock/           # 測試用的假 Whisper
 ├── .github/workflows/test.yml   # GitHub Actions 自動測試
 ├── motion/             # HyperFrames 專案
@@ -51,7 +53,7 @@ scripts/setup.sh
 
 | 類別 | 內容 |
 | --- | --- |
-| 系統套件 | ffmpeg、Python 3、Noto Sans CJK 中文字型（macOS 用 Homebrew 並另外安裝 Node.js；Ubuntu／Debian 用 apt） |
+| 系統套件 | ffmpeg、Python 3、Noto Sans CJK 中文字型、poppler（PDF 簡報用）（macOS 用 Homebrew 並另外安裝 Node.js；Ubuntu／Debian 用 apt） |
 | Python | 在專案內建立 `.venv`，安裝 faster-whisper、opencc、auto-editor；各腳本會自動使用它 |
 | Node 工具 | HyperFrames 渲染用的 Chrome、ffmpeg-skill（裝到 `.claude/skills/`） |
 
@@ -74,6 +76,7 @@ scripts/setup.sh --no-system          # 不用 brew／apt，只建 Python 環境
 
 ```bash
 scripts/pipeline.sh input/talk.mp4 --denoise \
+  --slides slides.pdf --slide-times times.txt \
   --title "三分鐘學會剪片" --subtitle "新手入門第一集" \
   --name "林小美" --role "主持人" \
   --end-card --platforms youtube,shorts,reels --blur
@@ -83,12 +86,13 @@ scripts/pipeline.sh input/talk.mp4 --denoise \
 
 | 步驟 | 工具 | 開關 |
 | --- | --- | --- |
-| 0. 去除雜音 | ffmpeg-skill | 有給 `--denoise` 才做；可指定 `light`／`medium`（預設）／`strong` |
-| 1. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整 |
-| 2. 自動字幕並燒錄 | Whisper | 預設執行；`--no-subs` 關閉，`--model`、`--language` 調整 |
-| 3. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
-| 4. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
-| 5. 平台輸出與規格檢查 | ffmpeg-skill | `--platforms`（預設 `youtube`）、`--fit`、`--blur`；`--no-deliver` 跳過 |
+| 1. 去除雜音 | ffmpeg-skill | 有給 `--denoise` 才做；可指定 `light`／`medium`（預設）／`strong` |
+| 2. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 和 `--slide-times` 才做；`--pip-pos`、`--pip-size` 調整講者畫面 |
+| 3. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整 |
+| 4. 自動字幕並燒錄 | Whisper | 預設執行；`--no-subs` 關閉，`--model`、`--language` 調整 |
+| 5. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
+| 6. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
+| 7. 平台輸出與規格檢查 | ffmpeg-skill | `--platforms`（預設 `youtube`）、`--fit`、`--blur`；`--no-deliver` 跳過 |
 
 `--accent "#2f80ed"` 可統一人名條、片頭、片尾的主色。結果放在 `output/<檔名>/`：
 
@@ -146,6 +150,37 @@ scripts/denoise.sh -l strong input/talk.mp4       # 雜音很明顯時，可能�
 | `strong` | medium 再做一次頻譜降噪 | 約 18 dB |
 
 上表是用合成雜音量測的結果，實際效果依錄音而定，建議先試 `medium`。在一鍵流程中，降噪會在剪靜音和聽寫之前進行，字幕辨識也會更準。
+
+### PDF 簡報子母畫面
+
+把簡報和講者影片合成一支影片：投影片佔滿畫面，講者縮小放在角落。需要 PDF 簡報（PowerPoint／Keynote／Google 簡報都能匯出 PDF）和一個換頁時間表：
+
+```
+# times.txt：時間  頁碼（# 之後是註解）
+0:00    -       # 「-」＝講者全螢幕（例如開場）
+0:15    1       # 0:15 起顯示第 1 頁
+1:23            # 沒寫頁碼＝下一頁（第 2 頁）
+2:40    5       # 可以跳頁
+5:10    -       # 回到講者全螢幕
+```
+
+時間以**原始影片**為準，可寫 `秒`、`分:秒`、`時:分:秒`，也可以有小數（`83.5`、`1:23.5`）。第一個時間點之前，講者會全螢幕顯示。
+
+```bash
+scripts/slides.py input/talk.mp4 slides.pdf times.txt                       # → output/talk_slides.mp4
+scripts/slides.py input/talk.mp4 slides.pdf times.txt --pip-pos br --pip-size 0.22
+```
+
+| 選項 | 說明 | 預設 |
+| --- | --- | --- |
+| `--pip-pos` | 講者位置：`tr` 右上、`tl` 左上、`br` 右下、`bl` 左下 | `tr`（不會擋到下方字幕和人名條） |
+| `--pip-size` | 講者畫面寬度佔畫面寬度的比例 | `0.28` |
+| `--margin` | 講者畫面離邊緣的距離（像素） | `32` |
+| `--border` | 講者畫面白框粗細，`0` 為不加框 | `4` |
+| `--size` | 輸出解析度 | `1920x1080` |
+| `--bg` | 投影片比例不是 16:9 時的底色 | `black` |
+
+時間表有錯時（頁碼超出、時間倒退、超過影片長度）會指出是第幾行。一鍵流程中，簡報合成排在剪靜音之前，所以時間表要對照原始影片填寫。
 
 ### 自動剪掉靜音（Auto-Editor）
 
@@ -380,7 +415,7 @@ npx skills add MakeMyClip/editor
 
 ```bash
 tests/run.sh                    # 全部測試（約 3 分鐘）
-tests/run.sh basic subtitles    # 只跑指定群組：basic denoise subtitles silence motion ff clip pipeline
+tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline
 ```
 
 測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。執行前請先跑過 `scripts/setup.sh`。
@@ -389,7 +424,7 @@ tests/run.sh basic subtitles    # 只跑指定群組：basic denoise subtitles s
 
 - **語法檢查**：`bash -n`、ShellCheck、Python 編譯檢查
 - **Ubuntu**：執行 `scripts/setup.sh` 後跑全部測試
-- **macOS**：執行 `scripts/setup.sh` 後跑 basic、denoise、subtitles、silence、ff 測試，確認 Homebrew 安裝流程正常
+- **macOS**：執行 `scripts/setup.sh` 後跑 basic、denoise、slides、subtitles、silence、ff 測試，確認 Homebrew 安裝流程正常
 
 也可以在 GitHub 的 Actions 頁面手動執行（Run workflow）。
 
