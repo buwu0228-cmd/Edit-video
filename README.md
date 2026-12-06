@@ -1,6 +1,6 @@
 # Edit-video
 
-用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音。
+用 [ffmpeg](https://ffmpeg.org/) 處理常見影片剪輯工作的腳本集合：裁剪、拼接、轉直式、調音量、燒錄中文字幕，並可用 Whisper 自動產生字幕、用 Auto-Editor 自動剪掉靜音，以及用 HyperFrames 製作片頭、人名條、片尾等動態設計。
 
 ## 專案結構
 
@@ -17,7 +17,12 @@ edit-video/
 │   ├── cut-silence.sh  # Auto-Editor 自動剪掉靜音
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
-│   └── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
+│   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
+│   └── motion.sh       # HyperFrames 片頭／人名條／片尾
+├── motion/             # HyperFrames 專案
+│   ├── index.html          # 預覽用（依序播放三個模板）
+│   ├── compositions/       # intro / lower-third / end-card 模板
+│   └── assets/             # GSAP、Noto Sans TC 字型
 ├── requirements.txt    # Python 套件（faster-whisper、opencc、auto-editor）
 ├── .gitignore
 └── README.md
@@ -27,6 +32,7 @@ edit-video/
 
 - ffmpeg（建議 4.4 以上，需含 libx264、libass）
 - 燒錄中文字幕需安裝中文字型，例如 Noto Sans CJK TC
+- 動態設計需 Node.js 22.19 以上與 Chrome（第一次渲染時 HyperFrames 會自動處理）
 - 自動字幕與剪靜音需 Python 3.9 以上，並安裝 `requirements.txt` 中的套件（Auto-Editor 也可用 `brew install auto-editor` 安裝）
 
 安裝方式：
@@ -96,6 +102,46 @@ scripts/cut-silence.sh -e premiere input/a.mp4     # 匯出 Premiere 專案，�
 ```bash
 scripts/cut-silence.sh input/a.mp4
 scripts/auto-subtitle.sh output/a_cut.mp4
+```
+
+### 動態設計（HyperFrames）
+
+`motion/` 是一個 [HyperFrames](https://hyperframes.heygen.com) 專案：用 HTML + GSAP 寫動畫，再渲染成影片。內建三個模板，文字與顏色都能用參數替換：
+
+| 模板 | 長度 | 輸出 | 參數 |
+| --- | --- | --- | --- |
+| `intro` 片頭標題卡 | 4 秒 | MP4（1920×1080） | `--title` `--subtitle` `--accent` `--bg` |
+| `lower-third` 人名條 | 5 秒 | MOV（ProRes 4444，透明背景） | `--name` `--role` `--accent` |
+| `end-card` 片尾 | 5 秒 | MP4（1920×1080） | `--headline` `--cta` `--accent` `--bg` |
+
+```bash
+# 產生素材（預設存到 output/intro.mp4、output/lower-third.mov、output/end-card.mp4）
+scripts/motion.sh intro --title "三分鐘學會剪片" --subtitle "新手入門第一集" --accent "#ff5a36"
+scripts/motion.sh lower-third --name "林小美" --role "資深剪輯師"
+scripts/motion.sh end-card --headline "感謝收看" --cta "記得訂閱、按讚"
+
+# 人名條疊加在影片第 3 秒
+scripts/motion.sh overlay input/a.mp4 output/lower-third.mov --at 3
+
+# 片頭 + 影片 + 片尾（自動配合影片的解析度和影格率）
+scripts/motion.sh bookend input/a.mp4 --intro output/intro.mp4 --end output/end-card.mp4
+
+# 在瀏覽器開啟 HyperFrames Studio 預覽、調整模板
+scripts/motion.sh preview
+```
+
+想改設計，直接編輯 `motion/compositions/*.html`：版面用 CSS，動畫寫在 GSAP timeline 裡。也可以安裝下方的 HyperFrames skill，讓 AI 助理幫你改或新增模板。
+
+完整流程範例：
+
+```bash
+scripts/cut-silence.sh input/a.mp4                       # 1. 剪掉靜音
+scripts/auto-subtitle.sh output/a_cut.mp4                # 2. 自動字幕
+scripts/motion.sh lower-third --name "林小美" --role "主持人"
+scripts/motion.sh overlay output/a_cut_sub.mp4 output/lower-third.mov --at 2   # 3. 人名條
+scripts/motion.sh intro --title "本集主題"
+scripts/motion.sh end-card
+scripts/motion.sh bookend output/a_cut_sub_overlay.mp4 --intro output/intro.mp4 --end output/end-card.mp4   # 4. 片頭片尾
 ```
 
 ### 燒錄字幕
@@ -173,6 +219,8 @@ npx ffmpeg-skill --all
 
 ### 3. HyperFrames：動態設計
 
+本專案的 `motion/` 已內建模板與 `scripts/motion.sh`。安裝 skill 後，可以請 AI 助理修改或新增模板：
+
 ```bash
 npx skills add heygen-com/hyperframes
 ```
@@ -186,4 +234,5 @@ npx skills add MakeMyClip/editor
 ## 備註
 
 - 影片與音訊檔已在 `.gitignore` 中排除，避免倉庫變得過大。
+- `motion/assets/fonts/` 內含 Noto Sans TC（SIL Open Font License 1.1）的繁中常用字子集，渲染時不依賴系統字型；GSAP 依其 [Standard License](https://gsap.com/standard-license) 免費使用。
 - 預設以 H.264（CRF 20）＋ AAC 192k 輸出，可直接修改腳本內的參數調整畫質與檔案大小。

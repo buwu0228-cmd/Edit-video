@@ -19,3 +19,8 @@ concat_list.txt
 # 系統檔
 .DS_Store
 Thumbs.db
+
+# HyperFrames
+node_modules/
+motion/renders/
+motion/.hyperframes/

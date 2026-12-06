@@ -1,0 +1,107 @@
+<!doctype html>
+<!-- 人名條（下方字卡）：5 秒，1920x1080，透明背景，用來疊加在影片上 -->
+<html
+  lang="zh-Hant"
+  data-composition-variables='[
+    {"id":"name","type":"string","label":"姓名","default":"王小明"},
+    {"id":"role","type":"string","label":"職稱／說明","default":"節目主持人"},
+    {"id":"accent","type":"color","label":"主色","default":"#ff5a36"}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <link rel="stylesheet" href="../assets/fonts/fonts.css" />
+    <script src="../assets/gsap.min.js"></script>
+    <style>
+      :root {
+        --accent: #ff5a36;
+        --font: "Noto Sans TC", sans-serif;
+      }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: transparent;
+      }
+      #root {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        font-family: var(--font);
+      }
+      #card {
+        position: absolute;
+        left: 120px;
+        bottom: 150px;
+        display: flex;
+        align-items: stretch;
+      }
+      #stripe {
+        width: 14px;
+        background: var(--accent);
+        transform-origin: center bottom;
+      }
+      #panel {
+        padding: 22px 48px 24px 32px;
+        background: rgba(12, 14, 18, 0.86);
+        clip-path: inset(0 100% 0 0);
+      }
+      #name {
+        color: #fff;
+        font-size: 64px;
+        font-weight: 800;
+        letter-spacing: 0.06em;
+        line-height: 1.2;
+        white-space: nowrap;
+      }
+      #role {
+        margin-top: 6px;
+        color: rgba(255, 255, 255, 0.78);
+        font-size: 36px;
+        font-weight: 500;
+        letter-spacing: 0.1em;
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="lower-third"
+      data-start="0"
+      data-duration="5"
+      data-width="1920"
+      data-height="1080"
+    >
+      <div id="card" class="clip" data-start="0" data-duration="5" data-track-index="0">
+        <div id="stripe"></div>
+        <div id="panel">
+          <div id="name"></div>
+          <div id="role"></div>
+        </div>
+      </div>
+    </div>
+    <script>
+      const v = window.__hyperframes.getVariables();
+      document.getElementById("name").textContent = v.name;
+      document.getElementById("role").textContent = v.role;
+      document.documentElement.style.setProperty("--accent", v.accent);
+
+      const tl = gsap.timeline({ paused: true });
+      // 進場：色條長出 → 底板展開 → 文字滑入
+      tl.fromTo("#stripe", { scaleY: 0 }, { scaleY: 1, duration: 0.35, ease: "power3.out" }, 0.1);
+      tl.fromTo("#panel",
+        { clipPath: "inset(0 100% 0 0)" },
+        { clipPath: "inset(0 0% 0 0)", duration: 0.6, ease: "power3.inOut" }, 0.3);
+      tl.fromTo("#name", { opacity: 0, x: -30 }, { opacity: 1, x: 0, duration: 0.5, ease: "power3.out" }, 0.6);
+      tl.fromTo("#role", { opacity: 0, x: -30 }, { opacity: 1, x: 0, duration: 0.5, ease: "power3.out" }, 0.75);
+      // 退場
+      tl.to("#panel", { clipPath: "inset(0 100% 0 0)", duration: 0.5, ease: "power3.in" }, 4.3);
+      tl.to("#stripe", { scaleY: 0, duration: 0.3, ease: "power3.in" }, 4.65);
+      window.__timelines["lower-third"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

@@ -1,0 +1,108 @@
+<!doctype html>
+<!-- 片尾卡：5 秒，1920x1080 -->
+<html
+  lang="zh-Hant"
+  data-composition-variables='[
+    {"id":"headline","type":"string","label":"主文字","default":"感謝收看"},
+    {"id":"cta","type":"string","label":"行動呼籲","default":"記得訂閱、按讚、開啟小鈴鐺"},
+    {"id":"accent","type":"color","label":"主色","default":"#ff5a36"},
+    {"id":"background","type":"color","label":"背景色","default":"#0f1115"}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <link rel="stylesheet" href="../assets/fonts/fonts.css" />
+    <script src="../assets/gsap.min.js"></script>
+    <style>
+      :root {
+        --ground: #0f1115;
+        --accent: #ff5a36;
+        --font: "Noto Sans TC", sans-serif;
+      }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--ground);
+      }
+      #root {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        font-family: var(--font);
+        background: var(--ground);
+      }
+      #stack {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+      }
+      #ring {
+        position: absolute;
+        left: 580px;
+        top: 160px;
+        width: 760px;
+        height: 760px;
+        border-radius: 50%;
+        border: 6px solid var(--accent);
+        opacity: 0.35;
+      }
+      #headline {
+        color: #fff;
+        font-size: 140px;
+        font-weight: 800;
+        letter-spacing: 0.12em;
+      }
+      #cta {
+        margin-top: 40px;
+        padding: 18px 48px;
+        color: #fff;
+        font-size: 44px;
+        font-weight: 800;
+        letter-spacing: 0.08em;
+        background: var(--accent);
+        border-radius: 999px;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="end-card"
+      data-start="0"
+      data-duration="5"
+      data-width="1920"
+      data-height="1080"
+    >
+      <div id="ring" class="clip" data-start="0" data-duration="5" data-track-index="0"></div>
+      <div id="stack" class="clip" data-start="0" data-duration="5" data-track-index="1">
+        <h1 id="headline"></h1>
+        <div id="cta"></div>
+      </div>
+    </div>
+    <script>
+      const v = window.__hyperframes.getVariables();
+      document.getElementById("headline").textContent = v.headline;
+      document.getElementById("cta").textContent = v.cta;
+      document.documentElement.style.setProperty("--accent", v.accent);
+      document.documentElement.style.setProperty("--ground", v.background);
+
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#ring", { scale: 0.4, opacity: 0 }, { scale: 1, opacity: 0.35, duration: 1.2, ease: "expo.out" }, 0);
+      tl.fromTo("#ring", { rotate: 0 }, { rotate: 25, duration: 5, ease: "none" }, 0);
+      tl.fromTo("#headline",
+        { opacity: 0, scale: 0.9, filter: "blur(10px)" },
+        { opacity: 1, scale: 1, filter: "blur(0px)", duration: 0.8, ease: "power4.out" }, 0.2);
+      tl.fromTo("#cta", { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.6, ease: "back.out(1.6)" }, 0.8);
+      // 結尾淡出到背景色
+      tl.to(["#ring", "#headline", "#cta"], { opacity: 0, duration: 0.6, ease: "power2.in" }, 4.4);
+      window.__timelines["end-card"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>
