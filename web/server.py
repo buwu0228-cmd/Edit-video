@@ -25,14 +25,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import security  # noqa: E402  （也把 scripts/ 加進 sys.path）
+import db  # noqa: E402
+import scan  # noqa: E402
+import secrets_store  # noqa: E402
+import sfx  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
 UPLOADS = ROOT / "input" / "web"
+QUARANTINE = ROOT / "input" / ".quarantine"   # 掃毒前的暫存區
+MAX_UPLOAD = int(float(os.environ.get("MAX_UPLOAD_GB", "50")) * 1e9)
 JOBS_DIR = ROOT / "output" / "web"
 VENV_PY = ROOT / ".venv" / "bin" / "python"
 PY = str(VENV_PY) if VENV_PY.exists() else sys.executable
 
-STEPS = ["去除雜音", "語音聽寫", "搭配簡報", "剪掉靜音", "字幕", "人名條", "片頭／片尾", "輸出平台"]
+STEPS = ["去除雜音", "語音聽寫", "搭配簡報", "剪掉靜音", "字幕", "人名條與音效", "片頭／片尾", "輸出平台"]
 LIMITS = {"shorts": 180, "reels": 90, "tiktok": 600, "linkedin": 600, "x": 140, "facebook": 14400, "youtube": 43200}
 DEFAULTS = {
     "denoise": "medium",          # None＝不做
@@ -41,10 +50,22 @@ DEFAULTS = {
     "cut": True, "threshold": "4%", "margin": "0.2s",
     "subs": True, "model": "small", "language": "zh",
     "name": "", "role": "",
+    "sfx_slide": "", "sfx_intro": "", "sfx_vol": 0.5,   # 音效庫的 id
     "title": "", "subtitle": "", "end_card": False, "headline": "", "cta": "",
     "platforms": ["youtube"], "blur": True,
 }
 WORK_FILES = {1: "00_denoise.mp4", 3: "00_slides.mp4", 4: "01_cut.mp4"}
+SETTINGS = ROOT / "data" / "settings.json"     # 「設定」頁存的預設值（只在本機）
+
+
+def user_defaults() -> dict:
+    d = dict(DEFAULTS)
+    try:
+        saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        d.update({k: v for k, v in saved.items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return d
 
 
 # ── 小工具 ──
@@ -67,6 +88,33 @@ def pdf_pages(path: Path) -> int:
     r = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True)
     m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
     return int(m.group(1)) if m else 0
+
+
+def has_video(path: Path) -> bool:
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=codec_type",
+                        "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    return "video" in r.stdout
+
+
+def sec_log(msg: str, kind: str = "info", ip: str = ""):
+    """安全紀錄：寫檔（一定有）＋寫進本機資料庫（有設定時）。"""
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(JOBS_DIR / "security.log", "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + f"[{kind}] " + msg + "\n")
+    db.record_event(kind, ip, msg)
+
+
+def log_tail(n=50) -> list:
+    f = JOBS_DIR / "security.log"
+    if not f.exists():
+        return []
+    out = []
+    for line in f.read_text(encoding="utf-8").splitlines()[-n:][::-1]:
+        m = re.match(r"(\S+ \S+) (?:\[(\w+)\] )?(.*)", line)
+        if m:
+            t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            out.append({"at": t, "kind": m.group(2) or "info", "ip": "", "detail": m.group(3)})
+    return out
 
 
 def parse_time(s: str) -> float:
@@ -146,12 +194,14 @@ class Job:
     def save(self):
         self.outdir.mkdir(parents=True, exist_ok=True)
         (self.outdir / "job.json").write_text(json.dumps(self.d, ensure_ascii=False, indent=2), encoding="utf-8")
+        db.record_job(self.d)
 
     def enabled(self) -> list:
         o, d = self.d["options"], self.d
         slides = bool(o.get("slides") and d.get("pdf"))
         return [bool(o.get("denoise")), bool(o.get("subs") or slides), slides, bool(o.get("cut")),
-                bool(o.get("subs")), bool(o.get("name")), bool(o.get("title") or o.get("end_card")),
+                bool(o.get("subs")), bool(o.get("name") or (o.get("sfx_slide") and slides)),
+                bool(o.get("title") or o.get("end_card")),
                 bool(o.get("platforms"))]
 
     def input_for(self, step: int) -> Path:
@@ -185,8 +235,16 @@ class Job:
                 cmd += ["--cut-map", str(out / "work" / "cut.json")]
         if not en[4]:
             cmd += ["--no-subs"]
-        if en[5]:
+        if o.get("name"):
             cmd += ["--name", o["name"], "--role", o.get("role", "")]
+        for opt, key in (("--sfx-slide", "sfx_slide"), ("--sfx-intro", "sfx_intro")):
+            if o.get(key):
+                f = sfx.path_of(o[key])
+                if not f:
+                    raise ValueError("找不到選擇的音效，可能已從音效庫刪除")
+                cmd += [opt, str(f)]
+        if o.get("sfx_slide") or o.get("sfx_intro"):
+            cmd += ["--sfx-vol", str(float(o.get("sfx_vol") or 0.5))]
         if o.get("title"):
             cmd += ["--title", o["title"], "--subtitle", o.get("subtitle", "")]
         if o.get("end_card"):
@@ -216,13 +274,17 @@ class Job:
         with Job.lock:
             if self.d["status"] == "running":
                 raise ValueError("這個工作正在處理中")
+            busy = [j for j in JOBS.values() if j is not self and j.d.get("status") == "running"]
+            if busy:
+                raise ValueError(f"「{busy[0].d['name']}」還在處理中，一次只處理一個工作，請等它完成")
             en = self.enabled()
             prev = self.d.get("steps") or ["todo"] * 8
             steps = []
             for i in range(8):
                 if not en[i]:
                     steps.append("off")
-                elif i + 1 < step and prev[i] in ("done", "reused"):
+                elif i + 1 < step and (prev[i] in ("done", "reused")
+                                       or (i + 1 in WORK_FILES and (self.outdir / "work" / WORK_FILES[i + 1]).exists())):
                     steps.append("reused")
                 else:
                     steps.append("todo")
@@ -280,7 +342,12 @@ class Job:
         el = time.time() - getattr(self, "_step_t0", time.time())
         self.d["progress"] = {"frac": frac, "eta": el * (1 - frac) / frac if frac > 0.02 else None}
     def _run(self, step: int):
-        cmd = self.command(step)
+        try:
+            cmd = self.command(step)
+        except ValueError as e:
+            self.d.update(status="failed", error=str(e), ended=time.time())
+            self.save()
+            return
         self.log.append("$ " + " ".join(f"'{c}'" if " " in c else c for c in cmd))
         try:
             env = dict(os.environ, PIPELINE_PROGRESS="1")
@@ -405,6 +472,21 @@ def load_jobs():
                 d["status"] = "failed"
                 d["error"] = "伺服器重新啟動，處理被中斷"
             JOBS[d["id"]] = Job(d)
+            db.record_job(d)
+    db.sync_sfx(sfx.load())
+
+
+def check_options(opts: dict):
+    for key in ("sfx_slide", "sfx_intro"):
+        if opts.get(key) and not sfx.path_of(opts[key]):
+            raise ValueError("找不到選擇的音效")
+    try:
+        v = float(opts.get("sfx_vol") or 0.5)
+    except (TypeError, ValueError):
+        raise ValueError("音效音量要是數字")
+    if not 0 < v <= 2:
+        raise ValueError("音效音量要在 0～2 之間")
+    opts["sfx_vol"] = v
 
 
 def new_job(video: str, pdf: str, options: dict) -> Job:
@@ -415,8 +497,9 @@ def new_job(video: str, pdf: str, options: dict) -> Job:
         ppath = (ROOT / pdf).resolve()
         if not ppath.is_relative_to(UPLOADS) or not ppath.exists():
             raise ValueError("找不到簡報，請重新上傳")
-    opts = dict(DEFAULTS)
+    opts = user_defaults()
     opts.update({k: v for k, v in options.items() if k in DEFAULTS})
+    check_options(opts)
     if opts["denoise"] not in (None, "", "light", "medium", "strong"):
         raise ValueError("降噪強度只能是 light、medium、strong")
     if opts["pip_pos"] not in ("tr", "tl", "br", "bl"):
@@ -433,9 +516,55 @@ def new_job(video: str, pdf: str, options: dict) -> Job:
     return job
 
 
+def security_report(addr) -> dict:
+    dbs = db.status()
+    events = db.recent_events(60) if dbs.get("connected") else log_tail(60)
+    files = db.recent_files(30) if dbs.get("connected") else []
+    cache = scan._cache_load()
+    return {
+        "scan": {"mode": security.scan_mode(), "engine": security.scanner_available(), "db": security.db_info(),
+                 "cached": len(cache), "chunked_over_gb": scan.CLAM_MAX / 1e9},
+        "firewall": {
+            "listen": f"{addr[0]}:{addr[1]}",
+            "rules": ["只接受本機（127.0.0.1／::1）連線，不開放給區域網路或網際網路",
+                      "Host 標頭必須是本機名稱（防 DNS rebinding）",
+                      "會修改資料的請求必須來自這個網頁（防 CSRF）",
+                      "嚴格的內容安全政策（CSP），不載入任何外部腳本或字型",
+                      "上傳檔案先進隔離區，掃毒與格式檢查通過才放行",
+                      "不支援 DMZ／連接埠轉發；遠端使用請透過 VPN"],
+            "os": security.os_firewall(),
+        },
+        "database": dbs,
+        "secrets": {"keys": secrets_store.listing(), "perms_ok": secrets_store.perms_ok(),
+                    "where": ".secrets/（權限 700／600，不進版控）"},
+        "events": events, "files": files,
+    }
+
+
 # ── HTTP ──
 class Handler(BaseHTTPRequestHandler):
     server_version = "EditVideo/1.0"
+
+    def end_headers(self):
+        for k, v in security.SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        super().end_headers()
+
+    def guard(self, write: bool) -> bool:
+        """程式層的防火牆：只接受本機、本機名稱、而且（改資料時）來自這個網頁的請求。"""
+        port = self.server.server_address[1]
+        why = ""
+        if not security.is_local_ip(self.client_address[0]):
+            why = "只接受本機連線"
+        elif not security.host_ok(self.headers.get("Host", ""), port):
+            why = "Host 不是本機"
+        elif write and (self.headers.get("X-Edit-Video") != "1" or not security.origin_ok(self.headers.get("Origin", ""), port)):
+            why = "請從一鍵剪片的網頁操作"
+        if why:
+            sec_log(f"拒絕 {self.command} {self.path[:200]}：{why}", "blocked", self.client_address[0])
+            self.send_json({"error": why}, 403)
+            return False
+        return True
 
     def log_message(self, fmt, *args):
         if os.environ.get("WEB_VERBOSE"):
@@ -519,6 +648,8 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        if not self.guard(write=False):
+            return
         url = urlparse(self.path)
         p = unquote(url.path)
         if p in ("/", "/index.html"):
@@ -527,11 +658,23 @@ class Handler(BaseHTTPRequestHandler):
             f = (STATIC / p[len("/static/"):]).resolve()
             return self.send_file(f) if f.is_relative_to(STATIC) else self.error("不允許", 403)
         if p == "/api/info":
-            return self.send_json({"steps": STEPS, "defaults": DEFAULTS,
+            return self.send_json({"steps": STEPS, "defaults": user_defaults(), "limits": LIMITS,
+                                   "scan": {"mode": security.scan_mode(), "engine": security.scanner_available()},
                                    "platforms": ["youtube", "shorts", "reels", "tiktok", "x", "linkedin", "facebook"]})
         if p == "/api/jobs":
             jobs = sorted(JOBS.values(), key=lambda j: -(j.d.get("created") or 0))
             return self.send_json([j.view(full=False) for j in jobs])
+        if p == "/api/sfx":
+            return self.send_json({"items": sfx.load(), "licenses": list(sfx.LICENSES)})
+        m = re.fullmatch(r"/api/sfx/([\w\-]+)/audio", p)
+        if m:
+            f = sfx.path_of(m.group(1))
+            return self.send_file(f) if f else self.error("找不到這個音效", 404)
+        if p == "/api/security":
+            return self.send_json(security_report(self.server.server_address))
+        if p == "/api/settings":
+            return self.send_json({"defaults": user_defaults(), "keys": secrets_store.listing(),
+                                   "db": db.status()})
         m = re.fullmatch(r"/api/jobs/([^/]+)(/.*)?", p)
         if m:
             j = self.job(m.group(1))
@@ -574,11 +717,32 @@ class Handler(BaseHTTPRequestHandler):
         self.send_file(out)
 
     def do_PUT(self):
+        if not self.guard(write=True):
+            return
         url = urlparse(self.path)
         p = unquote(url.path)
         try:
+            q = parse_qs(url.query)
             if p == "/api/upload":
-                return self.upload(parse_qs(url.query).get("name", [""])[0])
+                return self.upload(q.get("name", [""])[0])
+            if p == "/api/sfx/upload":
+                return self.upload_sfx(q.get("name", [""])[0], q.get("license", [""])[0],
+                                       q.get("category", [""])[0])
+            if p == "/api/settings":
+                body = self.read_json()
+                d = {k: v for k, v in (body.get("defaults") or {}).items() if k in DEFAULTS}
+                merged = user_defaults()
+                merged.update(d)
+                check_options(merged)
+                SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+                SETTINGS.write_text(json.dumps({k: merged[k] for k in DEFAULTS}, ensure_ascii=False, indent=1),
+                                    encoding="utf-8")
+                return self.send_json({"ok": True, "defaults": user_defaults()})
+            m = re.fullmatch(r"/api/keys/(\w+)", p)
+            if m:
+                secrets_store.set_key(m.group(1), str(self.read_json().get("value", "")))
+                sec_log(f"設定金鑰 {m.group(1)}（只存在本機 .secrets/）", "secret", self.client_address[0])
+                return self.send_json({"ok": True, "keys": secrets_store.listing()})
             m = re.fullmatch(r"/api/jobs/([^/]+)/(slides|subs)", p)
             if m:
                 j = self.job(m.group(1))
@@ -604,13 +768,67 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if not n:
             raise ValueError("檔案是空的")
+        if n > MAX_UPLOAD:
+            raise ValueError(f"檔案太大（上限 {MAX_UPLOAD / 1e9:g} GB，可用環境變數 MAX_UPLOAD_GB 調整）")
+        QUARANTINE.mkdir(parents=True, exist_ok=True)
         UPLOADS.mkdir(parents=True, exist_ok=True)
-        dest = UPLOADS / name
-        i = 1
-        while dest.exists():
-            dest = UPLOADS / f"{Path(name).stem}-{i}{ext}"
-            i += 1
-        tmp = dest.with_name("." + dest.name + ".part")
+        free = shutil.disk_usage(QUARANTINE).free
+        if n > free - 2e9:
+            raise ValueError(f"硬碟空間不夠（剩 {free / 1e9:.1f} GB）")
+        mode = security.scan_mode()
+        if mode == "required" and not security.scanner_available():
+            raise ValueError("沒有安裝掃毒軟體 ClamAV，為了安全不接受上傳。請執行 scripts/setup.sh 安裝")
+        tmp = QUARANTINE / f"{int(time.time() * 1000)}-{name}"
+        try:
+            with open(tmp, "wb") as f:
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                raise ValueError("上傳中斷，請再試一次")
+            # 1. 掃毒
+            res = security.scan_file(tmp, use_cache=False, source="upload", kind="pdf" if ext == ".pdf" else "video")
+            sec_log(f"掃毒 {name}（{n} bytes）：{res.status} {res.detail} [{res.engine}]",
+                    "virus" if res.status == "infected" else "scan", self.client_address[0])
+            if res.status == "infected":
+                raise ValueError(f"偵測到病毒（{res.detail}），檔案已刪除")
+            if res.status == "error":
+                raise ValueError(f"無法掃毒：{res.detail}")
+            # 2. 確認真的是影片／PDF（副檔名可以亂取）
+            if ext == ".pdf":
+                info = {"kind": "pdf", "pages": pdf_pages(tmp)}
+                if not info["pages"]:
+                    raise ValueError("讀不到這個 PDF，可能不是正常的 PDF 檔")
+            else:
+                info = {"kind": "video", "duration": probe_duration(tmp)}
+                if not info["duration"] or not has_video(tmp):
+                    raise ValueError("讀不到這支影片，可能不是正常的影片檔")
+            # 3. 放行
+            dest = UPLOADS / name
+            i = 1
+            while dest.exists():
+                dest = UPLOADS / f"{Path(name).stem}-{i}{ext}"
+                i += 1
+            shutil.move(str(tmp), dest)
+            scan.remember(dest, res)   # 剪片流程開始時不用再掃一次
+        finally:
+            tmp.unlink(missing_ok=True)
+        info.update(path=str(dest.relative_to(ROOT)), name=dest.name, scan=res.as_dict())
+        self.send_json(info)
+
+    def receive(self, name: str, limit: int) -> Path:
+        """收檔到隔離區，回傳暫存路徑（呼叫端負責刪除）。"""
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            raise ValueError("檔案是空的")
+        if n > limit:
+            raise ValueError(f"檔案太大（上限 {limit / 1e6:g} MB）")
+        QUARANTINE.mkdir(parents=True, exist_ok=True)
+        tmp = QUARANTINE / f"{int(time.time() * 1000)}-{name}"
         with open(tmp, "wb") as f:
             left = n
             while left > 0:
@@ -622,19 +840,26 @@ class Handler(BaseHTTPRequestHandler):
         if left:
             tmp.unlink(missing_ok=True)
             raise ValueError("上傳中斷，請再試一次")
-        tmp.rename(dest)
-        rel = str(dest.relative_to(ROOT))
-        if ext == ".pdf":
-            pages = pdf_pages(dest)
-            if not pages:
-                dest.unlink()
-                raise ValueError("讀不到這個 PDF")
-            return self.send_json({"path": rel, "name": dest.name, "kind": "pdf", "pages": pages})
-        dur = probe_duration(dest)
-        if not dur:
-            dest.unlink()
-            raise ValueError("讀不到這支影片")
-        self.send_json({"path": rel, "name": dest.name, "kind": "video", "duration": dur})
+        return tmp
+
+    def upload_sfx(self, name, license, category):
+        name = safe_name(name)
+        ext = Path(name).suffix.lower()
+        if ext not in sfx.AUDIO_EXT | {".zip"}:
+            raise ValueError("只能上傳音訊檔（wav、mp3、ogg、flac、m4a）或音效包 zip")
+        if security.scan_mode() == "required" and not security.scanner_available():
+            raise ValueError("沒有安裝掃毒軟體 ClamAV，為了安全不接受上傳")
+        tmp = self.receive(name, sfx.MAX_ZIP_TOTAL if ext == ".zip" else sfx.MAX_FILE)
+        try:
+            added = sfx.add_files(tmp, license=license if license in sfx.LICENSES else "", source="網頁上傳",
+                                  category=category.strip()[:30], name=Path(name).stem if ext != ".zip" else "")
+        except sfx.Rejected as e:
+            sec_log(f"拒收音效 {name}：{e}", "virus" if "病毒" in str(e) else "reject", self.client_address[0])
+            raise ValueError(str(e))
+        finally:
+            tmp.unlink(missing_ok=True)
+        sec_log(f"匯入音效 {name}：{len(added)} 個（{license or '從授權檔判斷'}）", "sfx", self.client_address[0])
+        self.send_json({"added": added})
 
     def save_slides(self, j: Job, rows):
         pages = j.d.get("pages", 0)
@@ -674,9 +899,26 @@ class Handler(BaseHTTPRequestHandler):
         j.save()
 
     def do_POST(self):
+        if not self.guard(write=True):
+            return
         p = unquote(urlparse(self.path).path)
         try:
             body = self.read_json()
+            if p == "/api/sfx/builtin":
+                added = sfx.make_builtin()
+                return self.send_json({"added": added, "items": sfx.load()})
+            if p == "/api/sfx/freesound":
+                q = str(body.get("query", "")).strip()[:80]
+                if not q:
+                    raise ValueError("請輸入關鍵字")
+                try:
+                    added = sfx.freesound(q, int(body.get("n", 5)))
+                except sfx.Rejected as e:
+                    raise ValueError(str(e))
+                except (OSError, PermissionError) as e:
+                    raise ValueError(f"連不上 Freesound：{e}")
+                sec_log(f"從 Freesound 下載 CC0 音效「{q}」：{len(added)} 個", "sfx", self.client_address[0])
+                return self.send_json({"added": added})
             if p == "/api/jobs":
                 job = new_job(body.get("video", ""), body.get("pdf", ""), body.get("options", {}))
                 job.start(1)
@@ -699,7 +941,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not 1 <= step <= 8:
                     raise ValueError("步驟要在 1～8 之間")
                 opts = body.get("options") or {}
-                j.d["options"].update({k: v for k, v in opts.items() if k in DEFAULTS})
+                newopts = dict(j.d["options"])
+                newopts.update({k: v for k, v in opts.items() if k in DEFAULTS})
+                check_options(newopts)
+                j.d["options"] = newopts
                 j.start(step)
                 return self.send_json(j.view())
         except ValueError as e:
@@ -709,6 +954,8 @@ class Handler(BaseHTTPRequestHandler):
         self.error("找不到", 404)
 
     def do_DELETE(self):
+        if not self.guard(write=True):
+            return
         p = unquote(urlparse(self.path).path)
         m = re.fullmatch(r"/api/jobs/([^/]+)", p)
         if m:
@@ -719,20 +966,46 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error("處理中，請先停止", 409)
             shutil.rmtree(j.outdir, ignore_errors=True)
             del JOBS[j.id]
+            db.delete_job(j.id)
             return self.send_json({"ok": True})
+        m = re.fullmatch(r"/api/sfx/([\w\-]+)", p)
+        if m:
+            try:
+                sfx.remove(m.group(1))
+            except sfx.Rejected as e:
+                return self.error(str(e), 404)
+            return self.send_json({"ok": True})
+        m = re.fullmatch(r"/api/keys/(\w+)", p)
+        if m:
+            secrets_store.delete(m.group(1))
+            sec_log(f"刪除金鑰 {m.group(1)}", "secret", self.client_address[0])
+            return self.send_json({"ok": True, "keys": secrets_store.listing()})
         self.error("找不到", 404)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="一鍵剪片的網頁介面")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--host", default="127.0.0.1", help="預設只讓本機連線")
+    ap.add_argument("--host", default="127.0.0.1", help="只能是本機位址（127.0.0.1 或 ::1）")
     ap.add_argument("--open", action="store_true", help="啟動後打開瀏覽器")
     args = ap.parse_args()
+    if not security.is_local_ip(args.host):
+        print("錯誤：為了安全，網頁介面只開放本機連線。要從別台裝置使用，請用 VPN（例如 Tailscale）連回這台電腦，"
+              "不要開放連接埠或設定 DMZ。", file=sys.stderr)
+        return 1
+    mode = security.scan_mode()
+    eng = security.scanner_available()
+    if mode == "required" and not eng:
+        print("注意：沒有安裝 ClamAV，網頁會拒絕上傳。請執行 scripts/setup.sh（或設定 SCAN_MODE=auto 略過，不建議）", flush=True)
+    dbs = db.status()
+    print("資料庫：" + (f"本機 PostgreSQL（{dbs.get('where')}）" if dbs["connected"] else dbs["error"]), flush=True)
     load_jobs()
+    if args.host == "::1":
+        ThreadingHTTPServer.address_family = __import__("socket").AF_INET6
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = f"http://{args.host}:{srv.server_address[1]}/"
+    url = f"http://{'[::1]' if ':' in args.host else args.host}:{srv.server_address[1]}/"
     print(f"網頁介面：{url}（按 Ctrl+C 結束）", flush=True)
+    print(f"安全：只接受本機連線；上傳掃毒 {mode}（{eng or '未安裝 ClamAV'}）；紀錄在 output/web/security.log", flush=True)
     if args.open:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:

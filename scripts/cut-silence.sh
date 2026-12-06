@@ -16,6 +16,7 @@
 #   scripts/cut-silence.sh -e premiere input/a.mp4
 #   scripts/cut-silence.sh -p input/a.mp4
 set -euo pipefail
+{ # 先讀完整支腳本再執行（處理中更新程式也不會出錯）
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 1; }
 
@@ -61,3 +62,5 @@ fi
 
 "$AE" "${args[@]}" -o "$out"
 echo "已輸出：$(ls -1t "$out"* 2>/dev/null | head -1)"
+exit
+}

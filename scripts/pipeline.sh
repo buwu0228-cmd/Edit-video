@@ -26,6 +26,10 @@
 #   --srt 檔案               直接使用這個字幕檔（時間要對應剪完靜音後的影片）
 # 人名條（HyperFrames，有給 --name 才加）
 #   --name 姓名  --role 職稱  --name-at 秒數（預設 2）
+# 音效（音效庫見 scripts/sfx.py；檔案會先掃毒）
+#   --sfx-slide 音效檔       每次換頁時播放（要搭配 --slides；時間會換算成剪輯後）
+#   --sfx-intro 音效檔       片頭開始時播放（要搭配 --title）
+#   --sfx-vol 倍數           音效音量，預設 0.5
 # 片頭／片尾（HyperFrames）
 #   --title 主標題  --subtitle 副標題       有給 --title 才加片頭
 #   --end-card                               加片尾
@@ -46,9 +50,14 @@
 # 校對字幕：第一次跑完後修改 <輸出資料夾>/transcript.srt（原始影片的時間），再加上
 #   --transcript <輸出資料夾>/transcript.srt 重新執行；改了剪靜音的門檻也不用重新校對。
 #
+# 安全：開始前先用 ClamAV 掃描影片、簡報、音效（scripts/scan.py；掃過沒改的檔案不會重掃）。
+#   沒有安裝 ClamAV 會停止；SCAN_MODE=auto 可略過（不建議）。
+#
 # 中間檔用較快的編碼設定（ENC_PRESET=veryfast、ENC_CRF=18，畫質不變、檔案較大），
 # 可用環境變數改掉。長影片請預留約 原始檔 ×4 的硬碟空間給 <輸出資料夾>/work/。
 set -euo pipefail
+# 整支腳本包在 { } 裡：bash 會先讀完全部再執行，處理中更新程式（例如 git pull）不會讓這次處理出錯
+{
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 # 優先使用 setup.sh 建立的 .venv
@@ -86,7 +95,7 @@ denoise=""
 slides="" slide_times="" pip_pos="" pip_size=""
 cut=1 threshold="4%" margin="0.2s" cut_map=""
 subs=1 model="small" language="zh" srt="" transcript=""
-name="" role="" name_at=2
+name="" role="" name_at=2 sfx_slide="" sfx_intro="" sfx_vol=0.5
 title="" subtitle="" end_card=0 headline="" cta="" accent=""
 platforms="youtube" fit="pad" blur=0 deliver=1 outdir=""
 while [ $# -gt 0 ]; do
@@ -109,6 +118,9 @@ while [ $# -gt 0 ]; do
     --name) name="$2"; shift 2 ;;
     --role) role="$2"; shift 2 ;;
     --name-at) name_at="$2"; shift 2 ;;
+    --sfx-slide) sfx_slide="$2"; shift 2 ;;
+    --sfx-intro) sfx_intro="$2"; shift 2 ;;
+    --sfx-vol) sfx_vol="$2"; shift 2 ;;
     --title) title="$2"; shift 2 ;;
     --subtitle) subtitle="$2"; shift 2 ;;
     --end-card) end_card=1; shift ;;
@@ -126,6 +138,9 @@ done
 [ -z "$srt" ] || [ -f "$srt" ] || die "找不到字幕檔：$srt"
 [ -z "$transcript" ] || [ -f "$transcript" ] || die "找不到講稿：$transcript"
 [ -z "$cut_map" ] || [ -f "$cut_map" ] || die "找不到剪輯時間軸：$cut_map"
+[ -z "$sfx_slide" ] || [ -f "$sfx_slide" ] || die "找不到音效：$sfx_slide"
+[ -z "$sfx_intro" ] || [ -f "$sfx_intro" ] || die "找不到音效：$sfx_intro"
+[[ "$sfx_vol" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--sfx-vol 要是數字，例如 0.5"
 if [ -n "$slides$slide_times" ]; then
   [ -n "$slides" ] || die "--slide-times 要搭配 --slides 使用"
   [ -f "$slides" ] || die "找不到簡報：$slides"
@@ -146,6 +161,13 @@ cur="$in"
 start=$(date +%s)
 echo "輸入：$in" >&2
 echo "輸出資料夾：$outdir" >&2
+
+# 安全檢查：所有拉進來的檔案先掃毒
+scan_list=("$in")
+[ -z "$slides" ] || scan_list+=("$slides")
+[ -z "$sfx_slide" ] || scan_list+=("$sfx_slide")
+[ -z "$sfx_intro" ] || scan_list+=("$sfx_intro")
+"$PY" "$DIR/scan.py" "${scan_list[@]}" >&2 || die "檔案沒有通過掃毒，停止處理（詳見上方訊息）"
 
 # 1. 降噪（放在聽寫之前，辨識會更準）
 if [ -n "$denoise" ]; then
@@ -209,12 +231,33 @@ if [ "$subs" -eq 1 ]; then
   cur="$work/02_sub.mp4"
 fi
 
-# 6. 人名條
-if [ -n "$name" ]; then
-  step "6. 人名條（HyperFrames）"
-  "$DIR/motion.sh" lower-third --name "$name" --role "$role" --accent "$accent" -o "$work/lower-third.mov" >&2
-  "$DIR/motion.sh" overlay "$cur" "$work/lower-third.mov" --at "$name_at" -o "$work/03_name.mp4" 2>&1 | progress
-  cur="$work/03_name.mp4"
+# 6. 人名條與換頁音效
+st_file="${slide_times:-}"
+{ [ -z "$st_file" ] || [ "$st_file" = auto ]; } && st_file="$outdir/slide-times.txt"
+sfx_times=()
+if [ -n "$sfx_slide" ]; then
+  if [ -f "$st_file" ]; then
+    copts=(); [ -n "$cut_map" ] && copts=(--cut-map "$cut_map")
+    read -r -a sfx_times <<< "$("$PY" "$DIR/sfx.py" times "$st_file" ${copts[@]+"${copts[@]}"})"
+  else
+    echo "略過換頁音效：沒有換頁時間表（要搭配 --slides）" >&2
+  fi
+fi
+if [ -n "$name" ] || [ ${#sfx_times[@]} -gt 0 ]; then
+  step "6. 人名條與音效"
+  if [ -n "$name" ]; then
+    "$DIR/motion.sh" lower-third --name "$name" --role "$role" --accent "$accent" -o "$work/lower-third.mov" >&2
+    "$DIR/motion.sh" overlay "$cur" "$work/lower-third.mov" --at "$name_at" -o "$work/03_name.mp4" 2>&1 | progress
+    cur="$work/03_name.mp4"
+  fi
+  if [ ${#sfx_times[@]} -gt 0 ]; then
+    echo "換頁音效：${#sfx_times[@]} 處" >&2
+    "$DIR/add-sfx.sh" "$cur" "$sfx_slide" "$work/03_sfx.mp4" -v "$sfx_vol" "${sfx_times[@]}" 2>&1 | progress
+    [ -f "$work/03_sfx.mp4" ] || die "加音效失敗"
+    [ "$cur" = "$work/03_name.mp4" ] && rm -f "$cur"
+    mv "$work/03_sfx.mp4" "$work/03_name.mp4"
+    cur="$work/03_name.mp4"
+  fi
 fi
 
 # 7. 片頭／片尾
@@ -231,6 +274,10 @@ if [ -n "$title" ] || [ "$end_card" -eq 1 ]; then
   fi
   "$DIR/motion.sh" bookend "$cur" "${bookend[@]}" -o "$work/04_bookend.mp4" 2>&1 | progress
   cur="$work/04_bookend.mp4"
+  if [ -n "$title" ] && [ -n "$sfx_intro" ]; then
+    "$DIR/add-sfx.sh" "$cur" "$sfx_intro" "$work/04_sfx.mp4" -v "$sfx_vol" 0 2>&1 | progress
+    mv "$work/04_sfx.mp4" "$cur"
+  fi
 fi
 
 # 成品（輸入本身不動，其餘中間檔：重跑時需要的 00_*、01_cut 留著）
@@ -267,3 +314,4 @@ step "完成（$(( $(date +%s) - start )) 秒）"
 for f in "$outdir"/*; do [ "$(basename "$f")" = work ] || echo "  $f" >&2; done
 echo "（中間檔在 $work/：$(du -sh "$work" | cut -f1)，重跑某一步時會用到，確認成品沒問題後可以刪除）" >&2
 exit "$status"
+}

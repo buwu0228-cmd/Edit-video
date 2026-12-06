@@ -20,6 +20,66 @@ scripts/web.sh       # 打開 http://127.0.0.1:8765
 
 改完只從受影響的步驟重跑（改字幕只重新燒錄，改換頁不用重新降噪、聽寫）。處理都在這台電腦上進行，伺服器只接受本機連線。
 
+右上角的**功能列**：
+
+| 功能 | 內容 |
+|---|---|
+| 專案 | 所有處理過的影片，打開或刪除 |
+| 音效庫 | 換頁、片頭音效；只收驗證過的音效（見[音效庫](#音效庫)） |
+| 安全中心 | 掃毒、防火牆、資料庫、金鑰狀態，最近的安全事件與掃描過的檔案 |
+| 設定 | 新專案的預設值（降噪、門檻、模型、音效…）、API 金鑰 |
+| 說明 | 操作方式與長影片建議 |
+
+## 安全：掃毒、防火牆、資料不上雲端
+
+| 項目 | 做法 |
+|---|---|
+| 掃毒 | 所有拉進來的檔案都用 ClamAV 掃：網頁上傳、剪片流程的輸入（影片、簡報、音效）、匯入或下載的音效。有病毒就拒收／停止處理 |
+| 大檔案 | ClamAV 單檔只能掃 2 GB；更大的影片切成 1 GB 一段（重疊 4 MB）逐段掃，整個檔案都掃得到 |
+| 不重複掃 | 掃過且沒改過的檔案記在 `data/scan-cache.json`；病毒碼更新後自動重掃 |
+| 隔離區 | 上傳先放 `input/.quarantine/`，掃毒、確認真的是影片／PDF 後才放行 |
+| 防火牆（程式層） | 只接受本機連線、Host 必須是本機（防 DNS rebinding）、修改資料要帶專用標頭且同源（防 CSRF）、嚴格 CSP |
+| 防火牆（系統） | `setup.sh --check` 和安全中心會顯示 macOS 防火牆／ufw 狀態並給建議指令 |
+| 資料庫 | 本機 PostgreSQL，**不開網路連接埠**，只用本機 socket（權限 700）；只接受本機位址，填雲端資料庫會被拒絕 |
+| 金鑰 | 存在 `.secrets/`（權限 700／600，不進版控）；每把金鑰只會用 HTTPS 送到它自己的服務，轉址到其他主機也會被擋 |
+
+**為什麼不設定 DMZ？** DMZ 會把這台電腦所有連接埠直接開放到網際網路，等於拆掉路由器的保護。這個工具只給本機用；要從手機或其他電腦使用，請用 VPN（例如 [Tailscale](https://tailscale.com/)、WireGuard）連回這台電腦，伺服器也拒絕綁定非本機位址。
+
+```bash
+scripts/scan.sh input/影片.mp4     # 手動掃毒（0＝乾淨、1＝有病毒、2＝無法掃描）
+scripts/db.sh init                 # 建立本機資料庫（setup.sh 會自動做）
+scripts/db.sh status               # 狀態與各表筆數
+scripts/db.sh backup               # 備份到 data/backups/（只存本機）
+```
+
+環境變數：`SCAN_MODE`＝`required`（預設，沒有 ClamAV 就拒絕）／`auto`／`off`；`MAX_UPLOAD_GB`（預設 50）；`DATABASE_URL`（自己的本機 PostgreSQL）。
+
+## 音效庫
+
+每個音效都要通過：**大小限制 → ClamAV 掃毒 → 壓縮檔安全解開（擋 `../` 路徑穿越、壓縮炸彈、執行檔）→ 授權確認 → ffprobe 確認只有音訊 → 重新轉成 48 kHz WAV 並清除所有中繼資料 → 記錄來源、授權、SHA-256**。
+
+```bash
+python3 scripts/sfx.py builtin                       # 8 個內建音效（本機用 ffmpeg 合成，CC0，免下載）
+python3 scripts/sfx.py import kenney_interface-sounds.zip   # 匯入 CC0 音效包（自動讀 License.txt）
+python3 scripts/sfx.py import ding.wav --license 自製
+python3 scripts/sfx.py freesound whoosh -n 5         # Freesound：只下載 CC0（需要 API 金鑰）
+python3 scripts/sfx.py list
+```
+
+推薦的公開音效來源（官方網站、授權清楚）：
+
+| 來源 | 授權 | 商用 | 備註 |
+|---|---|---|---|
+| [Kenney](https://kenney.nl/assets/category:Audio) | CC0 | 可以，免標示 | 下載 zip 直接匯入 |
+| [Freesound](https://freesound.org/)（只取 CC0） | CC0 | 可以，免標示 | 程式只下載 CC0，並再次檢查授權欄位 |
+| [Sonniss GDC Bundle](https://sonniss.com/gameaudiogdc) | Sonniss 免版稅授權 | 可以 | 匯入時選「自有授權」 |
+| YouTube 音效庫 | YouTube 授權 | 只限 YouTube 影片 | 匯入時選「自有授權」 |
+| BBC Sound Effects | RemArc（非商業） | 不行 | 不建議用在營利影片 |
+
+沒有任何單位會替音效檔做「資安認證」；這裡的做法是只用授權清楚的官方來源，並在本機完成掃毒、格式檢查、重新轉檔與雜湊紀錄。
+
+剪片流程使用音效：`pipeline.sh ... --slides 簡報.pdf --sfx-slide 音效.wav`（每次換頁播放，時間自動換算成剪輯後）、`--sfx-intro 音效.wav`（片頭開始時播放）、`--sfx-vol 0.5`。網頁介面在「更多選項」或「設定」選擇。
+
 ## 專案結構
 
 ```
@@ -27,7 +87,10 @@ edit-video/
 ├── input/          # 放原始影片（不進版控）
 ├── output/         # 處理後的影片（不進版控）
 ├── subtitles/      # 字幕檔（.srt / .ass）
-├── web/                # 網頁介面（server.py 只用 Python 標準庫，static/ 是前端）
+├── web/                # 網頁介面（server.py、security.py 連線檢查，static/ 是前端）
+├── assets/sfx/library/ # 音效庫（驗證過的 WAV ＋ catalog.json，不進版控）
+├── data/               # 本機資料庫、掃描快取、設定（不進版控）
+├── .secrets/           # 金鑰與資料庫連線設定（權限 700，不進版控）
 ├── scripts/
 │   ├── trim.sh         # 裁剪片段
 │   ├── concat.sh       # 拼接多支影片
@@ -39,6 +102,11 @@ edit-video/
 │   ├── slide_sync.py   # 自動判斷換頁時間
 │   ├── srt_remap.py    # 字幕時間換算（原始影片 → 剪掉靜音後）
 │   ├── web.sh          # 開啟網頁介面
+│   ├── scan.py / scan.sh # ClamAV 掃毒（快取、大檔分段）
+│   ├── sfx.py          # 音效庫（驗證、匯入、Freesound CC0）
+│   ├── add-sfx.sh      # 在指定時間疊上音效
+│   ├── db.py / db.sh   # 本機 PostgreSQL
+│   ├── secrets_store.py # 金鑰保管（只存本機、只送官方主機）
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
@@ -57,7 +125,7 @@ edit-video/
 │   ├── index.html          # 預覽用（依序播放三個模板）
 │   ├── compositions/       # intro / lower-third / end-card 模板
 │   └── assets/             # GSAP、Noto Sans TC 字型
-├── requirements.txt    # Python 套件（faster-whisper、opencc、auto-editor）
+├── requirements.txt    # Python 套件（faster-whisper、opencc、auto-editor、psycopg）
 ├── .gitignore
 └── README.md
 ```
@@ -107,13 +175,14 @@ scripts/pipeline.sh input/talk.mp4 --denoise \
 
 | 步驟 | 工具 | 開關 |
 | --- | --- | --- |
+| 開始前 | ClamAV | 掃描影片、簡報、音效；有病毒就停止（掃過沒改的檔案不重掃） |
 | 1. 去除雜音 | ffmpeg-skill | 有給 `--denoise` 才做；可指定 `light`／`medium`（預設）／`strong` |
 | 2. 聽寫 | Whisper | 要字幕或自動換頁時執行，**只聽一次**、用原始影片的時間；`--model`、`--language` 調整，`--transcript` 沿用校對過的講稿 |
 | 3. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 才做；換頁時間自動判斷（存成 `slide-times.txt`），或用 `--slide-times` 指定；`--pip-pos`、`--pip-size` 調整講者畫面 |
 | 4. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整；同時記下剪輯時間軸 `work/cut.json` |
 | 5. 字幕 | srt_remap＋FFmpeg | 預設執行；把講稿換算成剪輯後的時間再燒進影片；`--no-subs` 關閉 |
-| 6. 人名條 | HyperFrames | 有給 `--name` 才加；`--role`、`--name-at`（第幾秒出現，預設 2） |
-| 7. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
+| 6. 人名條與音效 | HyperFrames＋FFmpeg | 有給 `--name` 才加人名條（`--role`、`--name-at`）；`--sfx-slide` 每次換頁播放音效 |
+| 7. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭（`--sfx-intro` 加片頭音效）；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
 | 8. 平台輸出與規格檢查 | ffmpeg-skill | `--platforms`（預設 `youtube`）、`--fit`、`--blur`；`--no-deliver` 跳過；超過平台長度上限的自動略過 |
 
 `--accent "#2f80ed"` 可統一人名條、片頭、片尾的主色。結果放在 `output/<檔名>/`：
@@ -472,10 +541,10 @@ npx skills add MakeMyClip/editor
 
 ```bash
 tests/run.sh                    # 全部測試（約 3 分鐘）
-tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline web
+tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline security web
 ```
 
-測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。執行前請先跑過 `scripts/setup.sh`。
+測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。掃毒測試用 `tests/fixtures/eicar.*` 的 EICAR 測試病毒碼（業界標準的無害測試字串），不需要下載病毒碼；security 群組還會測試壓縮檔路徑穿越、壓縮炸彈、偽裝成音效的影片、金鑰外送與雲端資料庫位址。執行前請先跑過 `scripts/setup.sh`。
 
 每次推送到 `main` 或開 Pull Request 時，GitHub Actions 會自動：
 

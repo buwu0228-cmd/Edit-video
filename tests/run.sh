@@ -2,7 +2,7 @@
 # 端對端測試：用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出
 #
 # 用法：tests/run.sh [群組…]
-#   群組：basic denoise slides subtitles silence motion ff clip pipeline web（不指定則全部執行）
+#   群組：basic denoise slides subtitles silence motion ff clip pipeline security web（不指定則全部執行）
 #   例：tests/run.sh basic subtitles
 #
 # 需要先執行 scripts/setup.sh。字幕測試使用 tests/mock 的假 Whisper，不會下載模型。
@@ -15,6 +15,19 @@ trap 'rm -rf "$T"' EXIT
 export PYTHONPATH="$ROOT/tests/mock${PYTHONPATH:+:$PYTHONPATH}"
 export AE_PROGRESS=none
 LOG="$T/log.txt"
+# 掃毒：用測試病毒碼（EICAR），不需要下載真正的病毒碼；掃描快取、音效庫放在暫存區
+if command -v clamscan >/dev/null 2>&1; then
+  export CLAMSCAN_ARGS="-d $ROOT/tests/fixtures/eicar.hdb -d $ROOT/tests/fixtures/eicar.ndb"
+else
+  echo "注意：沒有 ClamAV，掃毒以外的測試改用 SCAN_MODE=auto（security 群組會失敗）" >&2
+  export SCAN_MODE=auto
+fi
+export SCAN_CACHE="$T/scan-cache.json" SFX_LIBRARY="$T/sfx-library"
+# 測試不寫進使用者的資料庫（security 群組的資料庫測試另外處理）
+REAL_DATABASE_URL="${DATABASE_URL:-}"
+export DATABASE_URL="postgresql:///edit_video_test?host=$T/no-socket"
+EICAR='X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+printf '%s' "$EICAR" > "$T/eicar.com"
 
 pass=0; fail=0; failed=()
 
@@ -73,6 +86,9 @@ ffmpeg -v error -y -i "$T/a.mp4" -f lavfi -i "anoisesrc=c=pink:a=0.05:d=9" \
 # gray.mp4：灰色畫面的「講者」、12 秒；slides.pdf：紅、綠、藍三頁
 ffmpeg -v error -y -f lavfi -i color=c=0x808080:s=1280x720:r=30:d=12 -f lavfi -i "sine=f=440:d=12" \
   -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac "$T/gray.mp4"
+# gray-quiet.mp4：同上但沒有聲音（量測音效位置用）
+ffmpeg -v error -y -f lavfi -i color=c=0x808080:s=1280x720:r=30:d=12 -f lavfi -i "anullsrc=r=48000:cl=stereo" \
+  -t 12 -c:v libx264 -pix_fmt yuv420p -c:a aac "$T/gray-quiet.mp4"
 python3 tests/make_pdf.py "$T/slides.pdf" 3
 cat > "$T/times.txt" <<'EOF'
 # 測試時間表
@@ -195,10 +211,22 @@ t_web() {
   curl -sf "$B/" | grep -q "一鍵剪片" || fail_with "首頁打不開" || return 1
   jq_() { python3 -c "import json,sys;d=json.load(sys.stdin);print($1)"; }
   local v p
-  v="$(curl -s -T "$T/gray.mp4" "$B/api/upload?name=web-test.mp4" | jq_ 'd["path"]')"
-  p="$(curl -s -T tests/fixtures/slides-zh.pdf "$B/api/upload?name=%E7%B0%A1%E5%A0%B1.pdf" | jq_ 'd["path"]')"
-  expect_contains <(curl -s -T tests/make_pdf.py "$B/api/upload?name=x.py") "只能上傳"
-  id="$(curl -s -X POST "$B/api/jobs" -d "{\"video\":\"$v\",\"pdf\":\"$p\",\"options\":{\"denoise\":null,\"cut\":false,\"platforms\":[]}}" | jq_ 'd["id"]')"
+  local H=(-H "X-Edit-Video: 1")
+  # 安全：沒有標頭、外來網站、外來 Host 都擋下；病毒與假影片拒收
+  expect_contains <(curl -s -T "$T/gray.mp4" "$B/api/upload?name=a.mp4") "請從一鍵剪片的網頁操作"
+  expect_contains <(curl -s "${H[@]}" -H "Origin: https://evil.example.com" -X POST "$B/api/jobs" -d '{}') "請從一鍵剪片的網頁操作"
+  expect_contains <(curl -s -H "Host: evil.example.com" "$B/api/jobs") "Host 不是本機"
+  expect_contains <(curl -s "${H[@]}" -T "$T/eicar.com" "$B/api/upload?name=movie.mp4") "偵測到病毒"
+  expect_contains <(curl -s "${H[@]}" -T tests/make_pdf.py "$B/api/upload?name=fake.mp4") "不是正常的影片"
+  [ -z "$(ls -A input/.quarantine 2>/dev/null)" ] || fail_with "隔離區沒有清空"
+  curl -sI "$B/" | grep -qi "content-security-policy" || fail_with "沒有 CSP 標頭"
+  v="$(curl -s "${H[@]}" -T "$T/gray-quiet.mp4" "$B/api/upload?name=web-test.mp4" | jq_ 'd["path"]')"
+  p="$(curl -s "${H[@]}" -T tests/fixtures/slides-zh.pdf "$B/api/upload?name=%E7%B0%A1%E5%A0%B1.pdf" | jq_ 'd["path"]')"
+  expect_contains <(curl -s "${H[@]}" -T tests/make_pdf.py "$B/api/upload?name=x.py") "只能上傳"
+  # 音效庫：產生內建音效，選為換頁音效
+  expect_contains <(curl -s "${H[@]}" -X POST "$B/api/sfx/builtin") "builtin-whoosh"
+  expect_contains <(curl -s "${H[@]}" -T "$T/eicar.com" "$B/api/sfx/upload?name=boom.mp3&license=CC0-1.0") "偵測到病毒"
+  id="$(curl -s "${H[@]}" -X POST "$B/api/jobs" -d "{\"video\":\"$v\",\"pdf\":\"$p\",\"options\":{\"denoise\":null,\"cut\":false,\"platforms\":[],\"sfx_slide\":\"builtin-ding\"}}" | jq_ 'd["id"]')"
   wait_job() { for _ in $(seq 120); do st="$(curl -s "$B/api/jobs/$id" | jq_ 'd["status"]')"; [ "$st" = running ] || break; sleep 1; done; }
   wait_job
   expect_eq "$st" "done" "第一次處理"
@@ -212,21 +240,173 @@ for r in json.load(sys.stdin)["rows"]: print("%d:%04.1f %s" % (r["time"] // 60, 
   curl -s "$B/api/jobs/$id/subs" | python3 -c '
 import json,sys
 d=json.load(sys.stdin); d["cues"][0]["text"]="網頁校對"; print(json.dumps(d))' > "$T/cues.json"
-  curl -s -X PUT "$B/api/jobs/$id/subs" --data-binary @"$T/cues.json" >/dev/null
-  curl -s -X POST "$B/api/jobs/$id/rerun" -d '{"from":5}' >/dev/null
+  # 換頁音效：第 3、6、8.9 秒
+  ffmpeg -hide_banner -i "output/web/$id/final.mp4" -af silencedetect=n=-45dB:d=0.3 -f null - 2>&1 \
+    | grep -oE "silence_end: [0-9.]+" | cut -d' ' -f2 > "$T/sfx-at.txt"
+  expect_near "$(sed -n 1p "$T/sfx-at.txt")" 3.0 0.1 "第一個換頁音效"
+  expect_near "$(sed -n 2p "$T/sfx-at.txt")" 6.0 0.1 "第二個換頁音效"
+  curl -s "${H[@]}" -X PUT "$B/api/jobs/$id/subs" --data-binary @"$T/cues.json" >/dev/null
+  curl -s "${H[@]}" -X POST "$B/api/jobs/$id/rerun" -d '{"from":5}' >/dev/null
   wait_job
   expect_eq "$st" "done" "改字幕後重跑"
   expect_contains "output/web/$id/subtitles.srt" "網頁校對"
   curl -s "$B/api/jobs/$id" | jq_ '" ".join(d["steps"])' > "$T/steps.txt"
   expect_contains "$T/steps.txt" "reused reused reused"
   # 修改換頁 → 從第 3 步重跑
-  curl -s -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":0,"page":"1"},{"time":5,"page":"3"}]}' >/dev/null
-  curl -s -X POST "$B/api/jobs/$id/rerun" -d '{"from":3}' >/dev/null
+  curl -s "${H[@]}" -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":0,"page":"1"},{"time":5,"page":"3"}]}' >/dev/null
+  curl -s "${H[@]}" -X POST "$B/api/jobs/$id/rerun" -d '{"from":3}' >/dev/null
   wait_job
   expect_eq "$st" "done" "改換頁後重跑"
   expect_contains "output/web/$id/slide-times.txt" "0:05.0   3"
-  expect_contains <(curl -s -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":1,"page":"9"}]}') "第 9 頁不存在"
+  expect_contains <(curl -s "${H[@]}" -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":1,"page":"9"}]}') "第 9 頁不存在"
+  # 金鑰：存在本機、畫面只看到遮罩
+  curl -s "${H[@]}" -X PUT "$B/api/keys/freesound" -d '{"value":"testkey123SECRET"}' >/dev/null
+  ! curl -s "$B/api/settings" | grep -q "SECRET" || fail_with "金鑰外洩到 API 回應"
+  curl -s "${H[@]}" -X DELETE "$B/api/keys/freesound" >/dev/null
   rm -rf "output/web/${id:?}" "${ROOT:?}/${v:?}" "${ROOT:?}/${p:?}"
+}
+
+# ── security：掃毒、音效驗證、金鑰、資料庫 ──
+t_scan() {
+  command -v clamscan >/dev/null || fail_with "沒有安裝 ClamAV" || return 1
+  local rc=0
+  scripts/scan.sh "$T/eicar.com" 2>"$T/scan.txt" || rc=$?
+  expect_eq "$rc" 1 "病毒要回傳 1"
+  expect_contains "$T/scan.txt" "偵測到病毒"
+  scripts/scan.sh "$T/a.mp4" 2>"$T/scan.txt"
+  expect_contains "$T/scan.txt" "掃毒通過"
+  scripts/scan.sh "$T/a.mp4" 2>"$T/scan.txt"
+  expect_contains "$T/scan.txt" "快取"
+  # 大檔案分段掃描：病毒剛好跨在兩段之間也要抓到（用小的分段大小模擬 2 GB 上限）
+  python3 -c "
+import os,sys
+d=os.urandom(3000000); s=b'EICAR-STANDARD-ANTIVIRUS-TEST-FILE'
+open(sys.argv[1],'wb').write(d[:999990]+s+d[999990:])" "$T/big.bin"
+  rc=0; SCAN_MAX_BYTES=1500000 SCAN_CHUNK_BYTES=1000000 scripts/scan.sh --no-cache "$T/big.bin" 2>"$T/scan.txt" || rc=$?
+  expect_eq "$rc" 1 "分段掃描要抓到跨段的病毒"
+  # 剪片流程：輸入有病毒就停止
+  cp "$T/eicar.com" "$T/virus.mp4"
+  rc=0; scripts/pipeline.sh "$T/virus.mp4" -o "$T/pv" --no-subs --no-cut --no-deliver 2>"$T/scan.txt" || rc=$?
+  [ "$rc" -ne 0 ] || fail_with "有病毒的影片不應該處理"
+  expect_contains "$T/scan.txt" "沒有通過掃毒"
+}
+t_sfx_verify() {
+  local P=(.venv/bin/python scripts/sfx.py)
+  "${P[@]}" builtin
+  expect_eq "$("${P[@]}" list | grep -c builtin-)" 8 "內建音效數量"
+  ffmpeg -v error -y -f lavfi -i "sine=f=600:d=0.5" -metadata comment="hidden" "$T/s1.mp3"
+  ffmpeg -v error -y -f lavfi -i testsrc=d=1 -f lavfi -i sine=d=1 -shortest -c:v libx264 -c:a aac -f matroska "$T/fake.mp3"
+  python3 - "$T" <<'PY'
+import sys, zipfile
+T = sys.argv[1]
+eicar = open(f"{T}/eicar.com", "rb").read()
+with zipfile.ZipFile(f"{T}/ok.zip", "w") as z:
+    z.write(f"{T}/s1.mp3", "Audio/click.mp3"); z.writestr("License.txt", "License: (Creative Commons Zero, CC0)"); z.writestr("run.exe", "MZ")
+with zipfile.ZipFile(f"{T}/nolic.zip", "w") as z:
+    z.write(f"{T}/s1.mp3", "a.mp3")
+with zipfile.ZipFile(f"{T}/slip.zip", "w") as z:
+    z.write(f"{T}/s1.mp3", "../../evil.mp3"); z.writestr("License.txt", "CC0")
+with zipfile.ZipFile(f"{T}/bomb.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("License.txt", "CC0"); z.writestr("big.wav", b"\0" * 200_000_000)
+with zipfile.ZipFile(f"{T}/virus.zip", "w") as z:
+    z.writestr("License.txt", "CC0"); z.writestr("boom.mp3", eicar)
+PY
+  "${P[@]}" import "$T/ok.zip"
+  expect_eq "$("${P[@]}" list | grep -c "ok-click")" 1 "CC0 音效包"
+  [ -z "$(find "$SFX_LIBRARY" -name '*.exe')" ] || fail_with "不應該收執行檔"
+  ffprobe -v error -show_entries format_tags -of csv=p=0 "$SFX_LIBRARY"/ok-click-*.wav > "$T/tags.txt"
+  ! grep -q hidden "$T/tags.txt" || fail_with "中繼資料沒有清除"
+  expect_contains <("${P[@]}" import "$T/nolic.zip" 2>&1) "找不到 CC0 授權"
+  expect_contains <("${P[@]}" import "$T/slip.zip" 2>&1) "不安全的路徑"
+  expect_contains <("${P[@]}" import "$T/bomb.zip" 2>&1) "壓縮炸彈"
+  expect_contains <("${P[@]}" import "$T/virus.zip" 2>&1) "偵測到病毒"
+  expect_contains <("${P[@]}" import "$T/fake.mp3" --license 自製 2>&1) "含有影像"
+  expect_contains <("${P[@]}" import "$T/s1.mp3" 2>&1) "請指定授權"
+  [ ! -e "$ROOT/evil.mp3" ] && [ ! -e "$(dirname "$ROOT")/evil.mp3" ] || fail_with "zip 路徑穿越"
+}
+t_sfx_freesound_mock() { # 不連網：模擬 Freesound 回應，確認只收 CC0、金鑰只送官方主機
+  .venv/bin/python - "$T" <<'PY'
+import json, subprocess, sys
+sys.path.insert(0, "scripts")
+import secrets_store, sfx
+T = sys.argv[1]
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=700:d=0.6", f"{T}/fs.mp3"], check=True)
+calls = []
+def fake_fetch(name, url, binary=False, max_bytes=0):
+    calls.append(url)
+    if "search" in url:
+        return json.dumps({"results": [
+            {"id": 1, "name": "whoosh.wav", "license": "http://creativecommons.org/publicdomain/zero/1.0/", "username": "a",
+             "url": "https://freesound.org/s/1/", "duration": 0.6, "previews": {"preview-hq-mp3": "https://cdn.freesound.org/p/1.mp3"}},
+            {"id": 2, "name": "attrib.wav", "license": "http://creativecommons.org/licenses/by/4.0/", "username": "b",
+             "url": "https://freesound.org/s/2/", "duration": 0.6, "previews": {"preview-hq-mp3": "https://cdn.freesound.org/p/2.mp3"}}]})
+    return open(f"{T}/fs.mp3", "rb").read()
+secrets_store.get = lambda n: "dummy"
+secrets_store.fetch = fake_fetch
+added = sfx.freesound("whoosh", 5)
+assert [e["license"] for e in added] == ["CC0-1.0"], added
+assert all("freesound.org" in u for u in calls), calls
+real = __import__("importlib").reload(secrets_store)
+try:
+    real.fetch("freesound", "https://evil.example.com/steal")
+    raise SystemExit("金鑰送到外部主機沒有被擋下")
+except PermissionError:
+    pass
+print("ok")
+PY
+}
+t_secrets() {
+  local d="$T/sec"; mkdir -p "$d"
+  .venv/bin/python - <<'PY'
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import secrets_store as s
+tmp = Path(tempfile.mkdtemp())
+s.DIR, s.FILE = tmp / ".secrets", tmp / ".secrets" / "keys.json"
+s.set_key("freesound", "abcd1234")
+assert s.get("freesound") == "abcd1234"
+assert oct(s.FILE.stat().st_mode & 0o777) == "0o600", oct(s.FILE.stat().st_mode)
+assert oct(s.DIR.stat().st_mode & 0o777) == "0o700"
+assert s.listing()[0]["masked"].startswith("abcd") and "1234" not in s.listing()[0]["masked"]
+PY
+  # 金鑰、資料庫、設定都不能進版控
+  grep -qx ".secrets/" .gitignore && grep -qx "data/" .gitignore || fail_with ".gitignore 缺少 .secrets/ 或 data/"
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    [ -z "$(git ls-files .secrets data)" ] || fail_with "金鑰或資料庫被加進版控"
+  fi
+  # 雲端資料庫位址要拒絕
+  DATABASE_URL="postgresql://u:p@db.example-cloud.com/x" .venv/bin/python scripts/db.py status > "$T/db.txt" || true
+  expect_contains "$T/db.txt" "拒絕連線到非本機"
+}
+t_db() { # 本機 PostgreSQL：沒有網路連接埠、可以寫入與查詢
+  export DATABASE_URL="$REAL_DATABASE_URL"
+  if [ ! -f data/postgres/data/PG_VERSION ]; then scripts/db.sh init; else scripts/db.sh start; fi
+  scripts/db.sh status > "$T/db.txt"
+  expect_contains "$T/db.txt" "網路監聽：（無"
+  .venv/bin/python - <<'PY'
+import sys
+sys.path.insert(0, "scripts")
+import db
+assert db.connect() is not None, db._last_error
+db.record_event("test", "127.0.0.1", "自動測試")
+assert any(e["detail"] == "自動測試" for e in db.recent_events(20))
+db._exec("DELETE FROM security_events WHERE kind = 'test'")
+PY
+}
+t_pipeline_sfx() { # 換頁在 2、5、7.5、10 秒；剪掉 0～1 秒的靜音後應該在 1、4、6.5、9 秒
+  ffmpeg -v error -y -f lavfi -i "sine=f=600:d=0.4" "$T/s2.wav"
+  scripts/pipeline.sh "$T/gray-quiet.mp4" -o "$T/psfx" --slides "$T/slides.pdf" --slide-times "$T/times.txt" --no-cut \
+    --no-subs --no-deliver --sfx-slide "$T/s2.wav" --sfx-vol 1 2>"$T/psfx.txt" || { tail -5 "$T/psfx.txt"; return 1; }
+  expect_contains "$T/psfx.txt" "換頁音效：4 處"
+  ffmpeg -hide_banner -i "$T/psfx/final.mp4" -af silencedetect=n=-45dB:d=0.2 -f null - 2>&1 \
+    | grep -oE "silence_end: [0-9.]+" | cut -d' ' -f2 > "$T/at.txt"
+  local i=1
+  for want in 2 5 7.5 10; do expect_near "$(sed -n "${i}p" "$T/at.txt")" "$want" 0.05 "第 $i 個換頁音效"; i=$((i + 1)); done
+  # 有剪輯時間軸（剪掉 0～1 秒）：音效跟著換算
+  printf '{"timebase":"30/1","chunks":[[0,30,99999],[30,360,1]]}' > "$T/cut1.json"
+  .venv/bin/python scripts/sfx.py times "$T/times.txt" --cut-map "$T/cut1.json" > "$T/t2.txt"
+  expect_eq "$(cat "$T/t2.txt")" "1.000 4.000 6.500 9.000"
 }
 
 # ── subtitles：Whisper 字幕（假模型） ──
@@ -369,7 +549,7 @@ t_pipeline_srt() {
 }
 
 # ── 執行 ──
-groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline web)
+groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline security web)
 for g in "${groups[@]}"; do
   echo; echo "[$g]"
   case "$g" in
@@ -391,7 +571,10 @@ for g in "${groups[@]}"; do
               run "pipeline.sh 簡報" t_pipeline_slides; run "pipeline.sh 簡報自動換頁" t_pipeline_slides_auto
               run "srt_remap.py 字幕時間換算" t_srt_remap; run "pipeline.sh 校對講稿後改剪輯" t_pipeline_transcript
               run "pipeline.sh 超過平台長度上限" t_pipeline_platform_limit ;;
-    web) run "網頁介面：上傳、處理、修改、局部重跑" t_web ;;
+    security) run "scan.sh 掃毒、快取、分段掃描、擋下有毒的輸入" t_scan; run "sfx.py 音效驗證（授權、路徑、炸彈、病毒、偽裝）" t_sfx_verify
+              run "sfx.py Freesound 只收 CC0、金鑰不外送" t_sfx_freesound_mock; run "金鑰只存本機、不進版控" t_secrets
+              run "本機 PostgreSQL（不開網路連接埠）" t_db; run "pipeline.sh 換頁音效" t_pipeline_sfx ;;
+    web) run "網頁介面：安全檢查、上傳、處理、音效、修改、局部重跑" t_web ;;
     *) echo "不認得的群組：$g" >&2; exit 2 ;;
   esac
 done

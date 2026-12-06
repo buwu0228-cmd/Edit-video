@@ -13,6 +13,7 @@
 #
 # 底層使用 ffmpeg-skill 的 audio.py（FFmpeg afftdn 降噪）。
 set -euo pipefail
+{ # 先讀完整支腳本再執行（處理中更新程式也不會出錯）
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 1; }
@@ -48,3 +49,5 @@ case "$level" in
   *) die "不認得的強度：${level}（可用 light、medium、strong）" ;;
 esac
 echo "已輸出：${out}"
+exit
+}

@@ -5,7 +5,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const app = $("#app");
-const STEP_NAMES = ["去除雜音", "語音聽寫", "搭配簡報", "剪掉靜音", "字幕", "人名條", "片頭／片尾", "輸出平台"];
+const STEP_NAMES = ["去除雜音", "語音聽寫", "搭配簡報", "剪掉靜音", "字幕", "人名條與音效", "片頭／片尾", "輸出平台"];
 const LIMITS = { shorts: 180, reels: 90, tiktok: 600, linkedin: 600, x: 140, facebook: 14400, youtube: 43200 };
 const STATE_TEXT = { done: "完成", reused: "沿用", run: "進行中", todo: "等待", off: "不執行", failed: "失敗" };
 const PLATFORMS = { youtube: "YouTube", shorts: "Shorts", reels: "Reels", tiktok: "TikTok", x: "X", linkedin: "LinkedIn", facebook: "Facebook" };
@@ -37,7 +37,7 @@ function toast(msg, ms = 2600) {
   clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), ms);
 }
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts,
+  const r = await fetch(path, { headers: { "Content-Type": "application/json", "X-Edit-Video": "1" }, ...opts,
     body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || `發生錯誤（${r.status}）`);
@@ -48,6 +48,10 @@ async function api(path, opts = {}) {
 let lastJob = localStorage.getItem("lastJob") || "";
 let stopPolling = () => {};
 function setNav(page, jobId) {
+  for (const k of ["jobs", "sfx", "security", "settings", "help"]) {
+    const a = $(`#menu-${k}`);
+    if (k === page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
   if (jobId) { lastJob = jobId; localStorage.setItem("lastJob", jobId); }
   const has = !!lastJob;
   const map = { home: "#/", process: `#/job/${lastJob}`, edit: `#/job/${lastJob}/edit` };
@@ -66,11 +70,37 @@ function route() {
   if ((m = h.match(/^#\/job\/([^/?]+)\/edit(?:\?tab=(\w+))?/))) return editPage(decodeURIComponent(m[1]), m[2]);
   if ((m = h.match(/^#\/job\/([^/?]+)(?:\?step=(\d))?/))) return processPage(decodeURIComponent(m[1]), m[2] ? +m[2] - 1 : null);
   if (h.startsWith("#/jobs")) return jobsPage();
+  if (h.startsWith("#/sfx")) return sfxPage();
+  if (h.startsWith("#/security")) return securityPage();
+  if (h.startsWith("#/settings")) return settingsPage();
+  if (h.startsWith("#/help")) return helpPage();
   return homePage();
 }
 window.addEventListener("hashchange", route);
 
 // ── 1. 首頁 ──
+let info = null;
+api("/api/info").then((d) => {
+  info = d;
+  const o = d.defaults || {};
+  Object.assign(more, { denoise: o.denoise || more.denoise, threshold: String(parseFloat(o.threshold) || 4), margin: String(parseFloat(o.margin) || 0.2),
+    model: o.model || more.model, language: o.language || more.language, pip_pos: o.pip_pos || more.pip_pos,
+    sfx_slide: o.sfx_slide || "", sfx_intro: o.sfx_intro || "", sfx_vol: o.sfx_vol || 0.5 });
+  if (!location.hash || location.hash === "#/") homePage(); }).catch(() => {});
+function scanBadge(sc) {
+  if (!sc) return "";
+  const m = { clean: ["done", "已掃毒"], partial: ["", "只掃了前 4 GB"], skipped: ["", "未掃毒"] }[sc.status];
+  return m ? `<span class="badge ${m[0]}" title="${esc(sc.detail || sc.engine)}">${m[1]}</span>` : "";
+}
+function scanNote() {
+  if (!info) return "";
+  const s = info.scan;
+  if (s.mode === "off") return '<div class="warn" style="font-size:14px">上傳掃毒已關閉（SCAN_MODE=off）。</div>';
+  if (!s.engine) return s.mode === "required"
+    ? '<div class="err" style="font-size:14px">沒有安裝掃毒軟體 ClamAV，為了安全不接受上傳。請先執行 <code>scripts/setup.sh</code>。</div>'
+    : '<div class="warn" style="font-size:14px">沒有安裝 ClamAV，上傳的檔案不會掃毒。</div>';
+  return "";
+}
 const TASKS = [
   ["denoise", "去除雜音", "冷氣聲、底噪"], ["slides", "搭配簡報", "自動判斷換頁（要先放 PDF）"],
   ["cut", "剪掉靜音", "說話前後留 0.2 秒"], ["subs", "自動字幕", "繁體中文，可校對"],
@@ -83,16 +113,18 @@ function homePage() {
   $("#top-status").textContent = "";
   const files = [home.video, home.pdf].filter(Boolean).map((f) => `
     <div class="file"><span>${esc(f.name)}</span><span class="muted num">${f.kind === "pdf" ? f.pages + " 頁" : fmt(f.duration)}</span>
+      ${scanBadge(f.scan)}
       <button class="x" data-remove="${f.kind}" aria-label="移除 ${esc(f.name)}">✕</button></div>`).join("");
   const count = TASKS.filter(([k]) => home.on[k] && (k !== "slides" || home.pdf)).length;
   app.innerHTML = `
   <section class="home"><div>
     <div><h1>把影片丟進來，剩下交給我</h1>
       <p class="lead">勾選要做的事，按一下就開始。每一步都可以在「處理流程」裡調整。</p></div>
+    ${scanNote()}
     <div class="drop" id="drop">
       ${ICON.upload}
       <div style="flex:1 1 260px"><div style="font-size:17px;font-weight:500">拖曳影片和簡報到這裡</div>
-        <div class="muted">MP4、MOV、MKV、WebM，也可以一起放 PDF 簡報</div></div>
+        <div class="muted">MP4、MOV、MKV、WebM，也可以一起放 PDF 簡報。收到後會先掃毒${info && info.scan.engine ? `（${esc(info.scan.engine)}）` : ""}再使用。</div></div>
       <label class="btn">選擇檔案<input id="pick" type="file" accept="video/*,.mp4,.mov,.mkv,.webm,.pdf" multiple class="hidden"></label>
       <div id="up" class="hidden" style="flex:1 1 100%"><div class="muted" id="up-name"></div><div class="bar"><div id="up-bar"></div></div></div>
       ${files ? `<div class="row" style="flex:1 1 100%">${files}</div>` : ""}
@@ -119,7 +151,7 @@ function homePage() {
   $("#start").addEventListener("click", startJob);
 }
 
-const more = { denoise: "medium", threshold: "4", margin: "0.2", model: "small", language: "zh", pip_pos: "tr",
+const more = { sfx_slide: "", sfx_intro: "", sfx_vol: 0.5, denoise: "medium", threshold: "4", margin: "0.2", model: "small", language: "zh", pip_pos: "tr",
   name: "", role: "", title: "", subtitle: "", end_card: true, headline: "", cta: "", platforms: ["youtube"], blur: true };
 function moreOptions() {
   const sel = (id, opts, v) => `<select id="${id}">${opts.map(([a, b]) => `<option value="${a}" ${a === v ? "selected" : ""}>${b}</option>`).join("")}</select>`;
@@ -143,6 +175,7 @@ function moreOptions() {
       <label class="field">片尾文字<input id="o-headline" value="${esc(more.headline)}" placeholder="感謝收看"></label>
       <label class="field">片尾提示<input id="o-cta" value="${esc(more.cta)}" placeholder="例如：記得訂閱"></label>
     </div>
+    ${sfxOptions()}
     <div class="${show("deliver")}" style="display:flex;flex-direction:column;gap:8px">
       <span class="field">輸出平台</span>
       <div class="chips">${Object.entries(PLATFORMS).map(([k, v]) => {
@@ -154,6 +187,26 @@ function moreOptions() {
     </div>
   </div></details>`;
 }
+let sfxItems = null;
+function loadSfx(then) {
+  api("/api/sfx").then((d) => { sfxItems = d.items; then && then(); }).catch(() => { sfxItems = []; });
+}
+function sfxSelect(id, value, cats) {
+  const items = (sfxItems || []).filter((e) => !cats || cats.includes(e.category) || !e.builtin);
+  return `<select id="${id}"><option value="">不加</option>${items.map((e) =>
+    `<option value="${esc(e.id)}" ${e.id === value ? "selected" : ""}>${esc(e.name)}（${esc(e.category)}）</option>`).join("")}</select>`;
+}
+function sfxOptions() {
+  if (sfxItems === null) { loadSfx(() => { if ($("#more")) { saveMore(); homePage(); } }); return ""; }
+  const slideOn = home.pdf && home.on.slides, introOn = home.on.bookend;
+  if (!slideOn && !introOn) return "";
+  if (!sfxItems.length) return `<p class="muted" style="margin:0">音效庫是空的，到 <a href="#/sfx">音效庫</a> 產生內建音效或匯入。</p>`;
+  return `<div class="grid3">
+    <label class="field ${slideOn ? "" : "hidden"}">換頁音效${sfxSelect("o-sfx-slide", more.sfx_slide, ["換頁", "介面"])}</label>
+    <label class="field ${introOn ? "" : "hidden"}">片頭音效${sfxSelect("o-sfx-intro", more.sfx_intro, ["片頭", "提示"])}</label>
+    <label class="field">音效音量 <input id="o-sfx-vol" type="range" min="0.1" max="1.5" step="0.1" value="${more.sfx_vol}"></label>
+  </div>`;
+}
 function saveMore() {
   const v = (id) => $("#" + id)?.value ?? "";
   if (!$("#more")) return;
@@ -161,14 +214,20 @@ function saveMore() {
   Object.assign(more, { denoise: v("o-denoise"), threshold: v("o-threshold"), margin: v("o-margin"), model: v("o-model"),
     language: v("o-language"), pip_pos: v("o-pip") || more.pip_pos, name: v("o-name"), role: v("o-role"), title: v("o-title"),
     subtitle: v("o-subtitle"), headline: v("o-headline"), cta: v("o-cta"),
-    platforms: $$('input[name="plat"]:checked').map((c) => c.value), blur: $("#o-blur")?.checked ?? true });
+    platforms: $$('input[name="plat"]:checked').map((c) => c.value), blur: $("#o-blur")?.checked ?? true,
+    sfx_slide: v("o-sfx-slide"), sfx_intro: v("o-sfx-intro"), sfx_vol: parseFloat(v("o-sfx-vol")) || 0.5 });
 }
 
 function uploadOne(file) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", "/api/upload?name=" + encodeURIComponent(file.name));
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) $("#up-bar").style.width = (100 * e.loaded / e.total) + "%"; };
+    xhr.setRequestHeader("X-Edit-Video", "1");
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      $("#up-bar").style.width = (100 * e.loaded / e.total) + "%";
+      if (e.loaded >= e.total) $("#up-name").textContent = `掃毒與檢查中：${file.name}（大檔案可能要幾分鐘）`;
+    };
     xhr.onload = () => {
       const d = JSON.parse(xhr.responseText || "{}");
       xhr.status < 300 ? resolve(d) : reject(new Error(d.error || "上傳失敗"));
@@ -202,6 +261,7 @@ async function startJob() {
     subs: on.subs, model: more.model, language: more.language,
     name: on.name ? more.name.trim() : "", role: more.role.trim(),
     title: on.bookend ? more.title.trim() : "", subtitle: more.subtitle.trim(),
+    sfx_slide: on.slides && home.pdf ? more.sfx_slide : "", sfx_intro: on.bookend ? more.sfx_intro : "", sfx_vol: more.sfx_vol,
     end_card: on.bookend, headline: more.headline.trim(), cta: more.cta.trim(),
     platforms: on.deliver ? more.platforms.filter((p) => home.video.duration <= LIMITS[p]) : [], blur: more.blur,
   };
@@ -217,7 +277,7 @@ async function startJob() {
 
 // ── 最近的專案 ──
 async function jobsPage() {
-  setNav("");
+  setNav("jobs");
   $("#top-status").textContent = "";
   const jobs = await api("/api/jobs");
   app.innerHTML = `<section class="process"><h1 style="margin:0">最近的專案</h1>
@@ -249,11 +309,12 @@ function stepNote(job, i) {
     `${job.pages} 頁 · 自動換頁`,
     `門檻 ${o.threshold}`,
     "燒進影片",
-    o.name,
+    [o.name, o.sfx_slide && "換頁音效"].filter(Boolean).join("＋"),
     [o.title && "片頭", o.end_card && "片尾"].filter(Boolean).join("＋"),
     o.platforms.map((p) => PLATFORMS[p] || p).join("、"),
   ][i];
 }
+function sfxName(id) { const e = (sfxItems || []).find((x) => x.id === id); return e ? e.name : id; }
 function stepFields(job, i) {
   const o = job.options;
   return [
@@ -262,8 +323,8 @@ function stepFields(job, i) {
     [["簡報", `${job.pages} 頁`], ["換頁時間", job.confirms.length ? `自動判斷，${job.confirms.length} 處待確認` : "自動判斷／已修改"], ["講者位置", { tr: "右上", tl: "左上", br: "右下", bl: "左下" }[o.pip_pos]]],
     [["靜音門檻", o.threshold], ["前後保留", o.margin], ["工具", "Auto-Editor"]],
     [["來源", "講稿換算成剪輯後時間"], ["每行", "最多 18 字"], ["校對", "在進階編輯逐句修改"]],
-    [["姓名", o.name || "—"], ["職稱", o.role || "—"], ["出現時間", "第 2 秒"]],
-    [["片頭", o.title || "不加"], ["片尾", o.end_card ? (o.headline || "感謝收看") : "不加"], ["提示", o.cta || "—"]],
+    [["姓名", o.name || "—"], ["職稱", o.role || "—"], ["換頁音效", o.sfx_slide ? sfxName(o.sfx_slide) : "不加"]],
+    [["片頭", o.title ? o.title + (o.sfx_intro ? `（音效：${sfxName(o.sfx_intro)}）` : "") : "不加"], ["片尾", o.end_card ? (o.headline || "感謝收看") : "不加"], ["提示", o.cta || "—"]],
     [["平台", o.platforms.map((p) => PLATFORMS[p] || p).join("、") || "—"], ["比例不同時", o.blur ? "模糊背景" : "加黑邊"], ["規格檢查", "輸出後自動做"]],
   ][i];
 }
@@ -274,7 +335,7 @@ const STEP_TIP = [
   "換頁信心低的地方請到進階編輯確認；改完從這一步重跑，不用重新聽寫。",
   "可以先在進階編輯預覽會剪掉哪些地方，確定了再重新處理。",
   "改字幕只會重新燒錄字幕和之後的步驟。",
-  "姓名與職稱在首頁的「更多選項」設定。",
+  "姓名與職稱、換頁音效在首頁的「更多選項」設定；音效時間跟著換頁時間，剪輯後自動換算。",
   "片頭需要主標題；片尾可以改文字與提示。",
   "超過平台長度上限的會自動略過；完成後會檢查解析度、音量和檔案大小。",
 ];
@@ -652,5 +713,225 @@ async function editPage(id, tab) {
   }
   drawLanes();
 }
+
+
+// ── 音效庫 ──
+const LIC_NOTE = { "CC0-1.0": "公眾領域，可商用、免標示", "自製": "自己製作", "自有授權": "已取得授權", "Pixabay": "Pixabay 授權", "其他": "使用者聲明" };
+let sfxFilter = "";
+async function sfxPage() {
+  setNav("sfx");
+  $("#top-status").textContent = "";
+  let d;
+  try { d = await api("/api/sfx"); } catch (e) { app.innerHTML = `<section class="page"><div class="err">${esc(e.message)}</div></section>`; return; }
+  sfxItems = d.items;
+  const cats = [...new Set(d.items.map((e) => e.category))];
+  const list = d.items.filter((e) => !sfxFilter || e.category === sfxFilter);
+  app.innerHTML = `<section class="page">
+    <div class="row" style="justify-content:space-between"><div><h1>音效庫</h1>
+      <p class="muted" style="margin:6px 0 0">每個音效都經過：授權確認 → 掃毒 → 格式檢查 → 重新轉檔清除夾帶內容 → 記錄 SHA-256</p></div>
+      ${d.items.some((e) => e.builtin) ? "" : '<button class="btn primary" id="builtin">產生內建音效（8 個，CC0）</button>'}</div>
+    ${cats.length > 1 ? `<div class="cats" role="group" aria-label="分類"><button data-cat="" aria-pressed="${!sfxFilter}">全部（${d.items.length}）</button>${cats.map((c) =>
+      `<button data-cat="${esc(c)}" aria-pressed="${c === sfxFilter}">${esc(c)}</button>`).join("")}</div>` : ""}
+    ${list.length ? `<div class="sfx-grid">${list.map((e) => `
+      <article class="card sfx">
+        <div class="row"><b>${esc(e.name)}</b><span class="muted num">${e.duration.toFixed(1)} 秒</span></div>
+        <div class="row" style="justify-content:flex-start;gap:6px"><span class="badge done" title="${esc(LIC_NOTE[e.license] || "")}">${esc(e.license)}</span>
+          <span class="badge ${e.scan_status === "clean" ? "done" : ""}">${e.builtin ? "本機合成" : e.scan_status === "clean" ? "已掃毒" : esc(e.scan_status)}</span>
+          <span class="badge" title="轉檔後 SHA-256：${esc(e.sha256)}">SHA ${esc(e.sha256.slice(0, 8))}</span></div>
+        <div class="muted">${esc(e.source)}${e.author ? " · " + esc(e.author) : ""}${e.origin_url ? ` · <a href="${esc(e.origin_url)}" target="_blank" rel="noopener noreferrer">來源</a>` : ""}</div>
+        <div class="row"><button class="play" data-play="${esc(e.id)}" aria-label="播放 ${esc(e.name)}">${ICON.play}</button>
+          <button class="btn danger" data-del="${esc(e.id)}" aria-label="刪除 ${esc(e.name)}">${ICON.del}</button></div>
+      </article>`).join("")}</div>` : '<p class="muted">音效庫是空的。先按「產生內建音效」，或從下方匯入。</p>'}
+    <div class="grid2">
+      <div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>匯入音效檔或音效包</h2>
+        <p class="muted" style="margin:0">wav、mp3、ogg、flac、m4a，或整包 zip（例如 Kenney 的 CC0 音效包，會自動讀 License.txt 確認授權）。</p>
+        <div class="grid2"><label class="field">授權${'<select id="sfx-lic"><option value="">從壓縮檔判斷</option>'}${d.licenses.map((l) => `<option value="${esc(l)}">${esc(l)}（${esc(LIC_NOTE[l] || "")}）</option>`).join("")}</select></label>
+          <label class="field">分類<input id="sfx-cat" placeholder="例如：換頁"></label></div>
+        <label class="btn">選擇檔案<input id="sfx-file" type="file" accept="audio/*,.zip" class="hidden"></label>
+        <div id="sfx-up" class="muted"></div>
+      </div>
+      <div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>從 Freesound 找 CC0 音效</h2>
+        <p class="muted" style="margin:0">只下載 CC0（公眾領域）的音效，下載後一樣經過全部檢查。需要在 <a href="#/settings">設定</a> 填 Freesound API 金鑰。</p>
+        <div class="row"><input id="fs-q" class="inp" placeholder="英文關鍵字，例如 whoosh" style="flex:1"><button class="btn" id="fs-go">搜尋並下載</button></div>
+        <div id="fs-msg" class="muted"></div>
+      </div>
+    </div>
+    <details class="more"><summary>推薦的公開音效來源（授權清楚、官方網站）</summary><div class="inner">
+      <table class="tbl"><tr><th>來源</th><th>授權</th><th>商用</th><th>怎麼匯入</th></tr>
+        <tr><td>Kenney（kenney.nl）音效包</td><td>CC0</td><td>可以，免標示</td><td>官網下載 zip → 上方「匯入」</td></tr>
+        <tr><td>Freesound（freesound.org）</td><td>只取 CC0</td><td>可以，免標示</td><td>填金鑰後用上方搜尋</td></tr>
+        <tr><td>Sonniss GDC Game Audio Bundle</td><td>Sonniss 免版稅授權</td><td>可以</td><td>官網下載 → 匯入時選「自有授權」</td></tr>
+        <tr><td>YouTube 音效庫（YouTube 工作室）</td><td>YouTube 授權</td><td>只限 YouTube 影片</td><td>選「自有授權」，只用在 YouTube</td></tr>
+        <tr><td>BBC Sound Effects</td><td>RemArc（非商業）</td><td>不行</td><td>不建議用在營利影片</td></tr>
+      </table></div></details>
+  </section>`;
+  let audio = null;
+  $$("[data-cat]").forEach((b) => b.addEventListener("click", () => { sfxFilter = b.dataset.cat; sfxPage(); }));
+  $$("[data-play]").forEach((b) => b.addEventListener("click", () => {
+    if (audio) audio.pause();
+    audio = new Audio(`/api/sfx/${encodeURIComponent(b.dataset.play)}/audio`); audio.play();
+  }));
+  $$("[data-del]").forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("從音效庫刪除這個音效？")) return;
+    try { await api(`/api/sfx/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" }); sfxPage(); } catch (e) { toast(e.message); }
+  }));
+  $("#builtin")?.addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    try { const r = await api("/api/sfx/builtin", { method: "POST" }); toast(`新增 ${r.added.length} 個內建音效`); sfxPage(); } catch (e) { toast(e.message); ev.target.disabled = false; }
+  });
+  $("#sfx-file").addEventListener("change", async (ev) => {
+    const f = ev.target.files[0]; if (!f) return;
+    $("#sfx-up").textContent = `上傳、掃毒與檢查中：${f.name}…`;
+    const q = new URLSearchParams({ name: f.name, license: $("#sfx-lic").value, category: $("#sfx-cat").value });
+    try {
+      const r = await fetch("/api/sfx/upload?" + q, { method: "PUT", body: f, headers: { "X-Edit-Video": "1" } });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || "匯入失敗");
+      toast(`已加入 ${data.added.length} 個音效`); sfxPage();
+    } catch (e) { $("#sfx-up").innerHTML = `<span class="err" style="display:block">${esc(e.message)}</span>`; }
+  });
+  $("#fs-go").addEventListener("click", async () => {
+    const q = $("#fs-q").value.trim(); if (!q) return;
+    $("#fs-msg").textContent = "搜尋、下載與檢查中…";
+    try { const r = await api("/api/sfx/freesound", { method: "POST", body: { query: q, n: 5 } }); toast(`新增 ${r.added.length} 個 CC0 音效`); sfxPage(); }
+    catch (e) { $("#fs-msg").innerHTML = `<span class="err" style="display:block">${esc(e.message)}</span>`; }
+  });
+}
+
+// ── 安全中心 ──
+const KIND_TEXT = { blocked: "擋下連線", virus: "病毒", scan: "掃毒", reject: "拒收", sfx: "音效", secret: "金鑰", info: "資訊" };
+function stateBadge(ok, warn, text) { return `<span class="badge ${ok ? "done" : warn ? "" : "failed"}">${esc(text)}</span>`; }
+async function securityPage() {
+  setNav("security");
+  $("#top-status").textContent = "";
+  let r;
+  try { r = await api("/api/security"); } catch (e) { app.innerHTML = `<section class="page"><div class="err">${esc(e.message)}</div></section>`; return; }
+  const sc = r.scan, fw = r.firewall, dbs = r.database, sk = r.secrets;
+  const scanOk = sc.mode !== "off" && !!sc.engine;
+  updateSecDot(r);
+  app.innerHTML = `<section class="page"><h1>安全中心</h1>
+    <div class="grid2">
+      <div class="card"><h2>掃毒 ${stateBadge(scanOk, sc.mode === "auto", scanOk ? "運作中" : sc.mode === "off" ? "已關閉" : "未安裝")}</h2>
+        <dl class="dl2"><dt>掃毒程式</dt><dd>${esc(sc.engine || "沒有安裝 ClamAV")}</dd>
+          <dt>病毒碼</dt><dd>${esc(sc.db.signatures ? `第 ${sc.db.signatures} 版（${sc.db.date}）` : sc.db.version || "—")}</dd>
+          <dt>模式</dt><dd>${{ required: "必須掃毒（沒有掃毒程式就拒收）", auto: "有掃毒程式才掃", off: "不掃（不建議）" }[sc.mode]}</dd>
+          <dt>範圍</dt><dd>網頁上傳、剪片流程的所有輸入（影片、簡報、音效）、匯入與下載的音效</dd>
+          <dt>大檔案</dt><dd>超過 ${sc.chunked_over_gb} GB 分段完整掃描</dd>
+          <dt>已掃過</dt><dd>${sc.cached} 個檔案（沒改過不重掃，病毒碼更新後自動重掃）</dd></dl></div>
+      <div class="card"><h2>防火牆 ${stateBadge(true, false, "程式層已啟用")}</h2>
+        <ul class="checks">${fw.rules.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+        <dl class="dl2" style="margin-top:12px"><dt>監聽位址</dt><dd class="num">${esc(fw.listen)}</dd>
+          <dt>${esc(fw.os.name)}</dt><dd>${stateBadge(fw.os.state === "on", fw.os.state === "unknown", { on: "開啟", off: "關閉", unknown: "無法偵測" }[fw.os.state])} ${esc(fw.os.detail || "")}
+          ${fw.os.hint ? `<div class="muted">建議：<code>${esc(fw.os.hint)}</code></div>` : ""}</dd></dl></div>
+      <div class="card"><h2>資料庫 ${stateBadge(dbs.connected, !dbs.configured, dbs.connected ? "本機 PostgreSQL" : dbs.configured ? "連不上" : "未設定")}</h2>
+        ${dbs.connected ? `<dl class="dl2"><dt>位置</dt><dd>${esc(dbs.where)}（資料庫 ${esc(dbs.database)}）</dd><dt>網路監聽</dt><dd>${esc(dbs.listen)}</dd>
+          <dt>版本</dt><dd>${esc(dbs.version)}</dd><dt>紀錄</dt><dd>${Object.entries(dbs.counts).map(([k, v]) => `${esc(k)} ${v}`).join("、")}</dd></dl>`
+          : `<p class="muted">${esc(dbs.error)}</p><p class="muted">建立：<code>scripts/db.sh init</code>（只在這台電腦、不開網路連接埠）。沒有資料庫也能正常剪片。</p>`}</div>
+      <div class="card"><h2>金鑰 ${stateBadge(sk.perms_ok, false, sk.perms_ok ? "只存本機" : "權限太寬")}</h2>
+        <dl class="dl2"><dt>存放</dt><dd>${esc(sk.where)}</dd>
+          ${sk.keys.map((k) => `<dt>${esc(k.label)}</dt><dd>${k.set ? esc(k.masked) : "未設定"}<div class="muted">只會送到 ${esc(k.hosts.join("、"))}</div></dd>`).join("")}</dl>
+        ${sk.perms_ok ? "" : '<p class="err">.secrets 的權限太寬，請執行 <code>chmod 700 .secrets && chmod 600 .secrets/*</code></p>'}</div>
+    </div>
+    <div class="card"><h2>最近的安全事件</h2>
+      ${r.events.length ? `<table class="tbl"><tr><th>時間</th><th>類型</th><th>來源</th><th>內容</th></tr>${r.events.map((e) => `<tr>
+        <td class="num">${new Date(e.at * 1000).toLocaleString("zh-TW")}</td><td>${stateBadge(!["virus", "blocked", "reject"].includes(e.kind), e.kind === "blocked", KIND_TEXT[e.kind] || e.kind)}</td>
+        <td class="num">${esc(e.ip || "")}</td><td>${esc(e.detail)}</td></tr>`).join("")}</table>` : '<p class="muted">沒有紀錄</p>'}</div>
+    ${r.files.length ? `<div class="card"><h2>最近掃描的檔案</h2><table class="tbl"><tr><th>時間</th><th>檔案</th><th>結果</th><th>SHA-256</th></tr>${r.files.map((f) => `<tr>
+      <td class="num">${new Date(f.at * 1000).toLocaleString("zh-TW")}</td><td>${esc(f.name)} <span class="muted">${size(f.size)}</span></td>
+      <td>${stateBadge(f.status === "clean", f.status === "partial", { clean: "乾淨", infected: "病毒：" + (f.detail || ""), partial: "部分" }[f.status] || f.status)}</td>
+      <td class="num" title="${esc(f.sha256)}">${esc(f.sha256.slice(0, 16))}…</td></tr>`).join("")}</table></div>` : ""}
+    <div class="card"><h2>為什麼不設定 DMZ？</h2><p style="margin:0">DMZ 會把這台電腦的所有連接埠直接開放到網際網路，等於拆掉路由器的保護。
+      這個工具只給本機使用；要從外面（手機、其他電腦）使用，請用 VPN（例如 Tailscale、WireGuard）連回這台電腦，再開 <code>http://127.0.0.1</code>。</p></div>
+  </section>`;
+}
+function updateSecDot(r) {
+  const ok = r.scan.mode !== "off" && r.scan.engine;
+  $("#sec-dot").className = "dot " + (ok ? (r.firewall.os.state === "off" ? "warn" : "ok") : "bad");
+}
+
+// ── 設定 ──
+async function settingsPage() {
+  setNav("settings");
+  $("#top-status").textContent = "";
+  let r;
+  try { r = await api("/api/settings"); } catch (e) { app.innerHTML = `<section class="page"><div class="err">${esc(e.message)}</div></section>`; return; }
+  if (sfxItems === null) await new Promise((ok) => loadSfx(ok));
+  const d = r.defaults;
+  const sel = (id, opts, v) => `<select id="${id}">${opts.map(([a, b]) => `<option value="${a}" ${String(a) === String(v) ? "selected" : ""}>${b}</option>`).join("")}</select>`;
+  app.innerHTML = `<section class="page"><h1>設定</h1>
+    <div class="card" style="display:flex;flex-direction:column;gap:14px"><h2>新專案的預設值</h2>
+      <div class="grid3">
+        <label class="field">降噪強度${sel("s-denoise", [["light", "輕度"], ["medium", "中度"], ["strong", "強"]], d.denoise || "medium")}</label>
+        <label class="field">靜音門檻（%）<input id="s-threshold" class="num" value="${esc(String(d.threshold).replace("%", ""))}"></label>
+        <label class="field">說話前後保留（秒）<input id="s-margin" class="num" value="${esc(String(d.margin).replace("s", ""))}"></label>
+        <label class="field">辨識模型${sel("s-model", [["tiny", "tiny"], ["base", "base"], ["small", "small"], ["medium", "medium"], ["large-v3", "large-v3"]], d.model)}</label>
+        <label class="field">語言${sel("s-language", [["zh", "中文（台灣繁體）"], ["en", "English"], ["ja", "日本語"]], d.language)}</label>
+        <label class="field">講者位置${sel("s-pip", [["tr", "右上"], ["tl", "左上"], ["br", "右下"], ["bl", "左下"]], d.pip_pos)}</label>
+        <label class="field">換頁音效${sfxSelect("s-sfx-slide", d.sfx_slide)}</label>
+        <label class="field">片頭音效${sfxSelect("s-sfx-intro", d.sfx_intro)}</label>
+        <label class="field">音效音量<input id="s-sfx-vol" class="num" value="${esc(d.sfx_vol)}"></label>
+      </div>
+      <div><button class="btn primary" id="s-save">儲存預設值</button></div></div>
+    <div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>API 金鑰</h2>
+      <p class="muted" style="margin:0">金鑰只存在這台電腦的 <code>.secrets/</code>（不進版控、不上傳），每把金鑰只會送到它自己的服務；存好後畫面只顯示前 4 碼。</p>
+      ${r.keys.map((k) => `<div class="row"><label class="field" style="flex:1">${esc(k.label)}${k.set ? `（目前：${esc(k.masked)}）` : ""}
+          <input type="password" id="key-${esc(k.name)}" autocomplete="off" placeholder="${k.set ? "輸入新的金鑰以更換" : "貼上金鑰"}"></label>
+        <button class="btn" data-key="${esc(k.name)}">儲存</button>${k.set ? `<button class="btn danger" data-unkey="${esc(k.name)}">刪除</button>` : ""}
+        <a class="muted" href="${esc(k.apply)}" target="_blank" rel="noopener noreferrer">申請金鑰</a></div>`).join("")}</div>
+    <div class="card"><h2>本機資料庫（PostgreSQL）</h2>
+      ${r.db.connected ? `<p style="margin:0">已連線：${esc(r.db.where)}，網路監聽：${esc(r.db.listen)}。記錄專案、掃毒結果、安全事件與音效來源。</p>`
+        : `<p class="muted" style="margin:0">${esc(r.db.error)}</p>`}
+      <p class="muted">指令：<code>scripts/db.sh init</code> 建立、<code>scripts/db.sh status</code> 狀態、<code>scripts/db.sh backup</code> 備份到 data/backups/。只接受本機資料庫，雲端位址會被拒絕。</p></div>
+  </section>`;
+  $("#s-save").addEventListener("click", async () => {
+    const v = (id) => $("#" + id).value;
+    const defaults = { denoise: v("s-denoise"), threshold: (parseFloat(v("s-threshold")) || 4) + "%", margin: (parseFloat(v("s-margin")) || 0.2) + "s",
+      model: v("s-model"), language: v("s-language"), pip_pos: v("s-pip"), sfx_slide: v("s-sfx-slide"), sfx_intro: v("s-sfx-intro"), sfx_vol: parseFloat(v("s-sfx-vol")) || 0.5 };
+    try {
+      const res = await api("/api/settings", { method: "PUT", body: { defaults } });
+      info && (info.defaults = res.defaults);
+      Object.assign(more, { denoise: defaults.denoise, threshold: String(parseFloat(defaults.threshold)), margin: String(parseFloat(defaults.margin)),
+        model: defaults.model, language: defaults.language, pip_pos: defaults.pip_pos, sfx_slide: defaults.sfx_slide, sfx_intro: defaults.sfx_intro, sfx_vol: defaults.sfx_vol });
+      toast("已儲存");
+    } catch (e) { toast(e.message); }
+  });
+  $$("[data-key]").forEach((b) => b.addEventListener("click", async () => {
+    const inp = $(`#key-${b.dataset.key}`);
+    if (!inp.value.trim()) return toast("請先貼上金鑰");
+    try { await api(`/api/keys/${b.dataset.key}`, { method: "PUT", body: { value: inp.value } }); inp.value = ""; toast("已儲存在本機"); settingsPage(); } catch (e) { toast(e.message); }
+  }));
+  $$("[data-unkey]").forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("刪除這把金鑰？")) return;
+    try { await api(`/api/keys/${b.dataset.unkey}`, { method: "DELETE" }); settingsPage(); } catch (e) { toast(e.message); }
+  }));
+}
+
+// ── 說明 ──
+function helpPage() {
+  setNav("help");
+  $("#top-status").textContent = "";
+  app.innerHTML = `<section class="page"><h1>說明</h1>
+    <div class="grid2">
+      <div class="card"><h2>三步驟</h2><ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
+        <li><b>開始</b>：放入影片（可加 PDF 簡報），勾選要做的事。檔案會先掃毒。</li>
+        <li><b>處理流程</b>：看 8 個步驟的進度；點步驟看設定，可以只從某一步重跑。</li>
+        <li><b>進階編輯</b>：修改換頁時間、校對字幕、預覽剪掉的靜音；存檔後只重跑受影響的步驟。</li></ol></div>
+      <div class="card"><h2>功能列</h2><dl class="dl2">
+        <dt>專案</dt><dd>所有處理過的影片，可打開或刪除</dd>
+        <dt>音效庫</dt><dd>換頁、片頭音效；只收經過驗證的音效</dd>
+        <dt>安全中心</dt><dd>掃毒、防火牆、資料庫、金鑰狀態與安全事件</dd>
+        <dt>設定</dt><dd>新專案預設值、API 金鑰</dd></dl></div>
+      <div class="card"><h2>長影片的建議</h2><ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
+        <li>處理時間約影片長度的 0.5～2 倍；處理中可以關掉瀏覽器。</li>
+        <li>硬碟請預留原始檔約 5 倍空間。</li>
+        <li>先校對字幕、確認換頁，再調整剪靜音門檻，不用重新聽寫。</li>
+        <li>Shorts、Reels 等有長度上限，超過會自動略過。</li></ul></div>
+      <div class="card"><h2>安全</h2><ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
+        <li>影片、金鑰、資料庫都只在這台電腦，不上傳雲端。</li>
+        <li>網頁只開放本機；遠端請用 VPN，不要設定 DMZ 或連接埠轉發。</li>
+        <li>所有拉進來的檔案（影片、簡報、音效）都會先用 ClamAV 掃毒。</li></ul></div>
+    </div></section>`;
+}
+api("/api/security").then(updateSecDot).catch(() => {});
 
 route();

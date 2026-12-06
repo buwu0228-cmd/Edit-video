@@ -7,9 +7,12 @@
 #   --whisper-cpp [模型] 另外安裝 whisper.cpp 並下載模型（MakeMyClip 字幕用），模型預設 small
 #                        可用 tiny / base / small / medium / large-v3
 #   --prefetch [模型]    預先下載 faster-whisper 模型（Whisper 字幕用），預設 small
+#   --no-db              不建立本機 PostgreSQL 資料庫（沒有資料庫也能剪片，只是不留紀錄）
+#   --no-freshclam       不下載 ClamAV 病毒碼（CI 預設不下載，測試用 tests/fixtures 的測試病毒碼）
 #
 # 會安裝：
-#   系統   ffmpeg、Python 3、Noto Sans CJK 中文字型、poppler（PDF 簡報用；macOS 另含 Node.js）
+#   系統   ffmpeg、Python 3、Noto Sans CJK 中文字型、poppler（PDF 簡報用；macOS 另含 Node.js）、
+#          ClamAV（掃毒）、PostgreSQL（本機資料庫，不開網路連接埠）
 #   Python 專案內的 .venv：faster-whisper、opencc、auto-editor（requirements.txt）
 #   Node   HyperFrames 渲染用的 Chrome、ffmpeg-skill（裝到 .claude/skills/）
 #
@@ -26,7 +29,8 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '  \033[33m! %s\033[0m\n' "$*"; }
 has()  { command -v "$1" >/dev/null 2>&1; }
 
-check_only=0 system=1 whispercpp="" prefetch=""
+check_only=0 system=1 whispercpp="" prefetch="" with_db=1 freshclam=1
+[ -n "${CI:-}" ] && freshclam=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check_only=1; shift ;;
@@ -35,6 +39,8 @@ while [ $# -gt 0 ]; do
       if [ $# -ge 2 ] && [[ "$2" != --* ]]; then whispercpp="$2"; shift 2; else whispercpp="small"; shift; fi ;;
     --prefetch)
       if [ $# -ge 2 ] && [[ "$2" != --* ]]; then prefetch="$2"; shift 2; else prefetch="small"; shift; fi ;;
+    --no-db) with_db=0; shift ;;
+    --no-freshclam) freshclam=0; shift ;;
     -h|--help) usage ;;
     *) echo "不認得的選項：$1" >&2; usage ;;
   esac
@@ -49,7 +55,40 @@ node_ok() { has node && node -e 'const [a,b]=process.versions.node.split(".").ma
 ffmpeg_full() { "${1:-ffmpeg}" -hide_banner -buildconf 2>/dev/null | grep -q libass && "${1:-ffmpeg}" -hide_banner -buildconf 2>/dev/null | grep -q libx264; }
 py_ok() { has python3 && python3 -c 'import sys;sys.exit(0 if sys.version_info>=(3,10) else 1)'; }
 
+pg_bin() {
+  if has pg_ctl; then dirname "$(command -v pg_ctl)"; return 0; fi
+  for d in /usr/lib/postgresql/*/bin /opt/homebrew/opt/postgresql@*/bin /usr/local/opt/postgresql@*/bin; do
+    [ -x "$d/pg_ctl" ] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
 # ───────────────────────── 安裝 ─────────────────────────
+install_security() {
+  say "5. 掃毒與本機資料庫"
+  if has clamscan; then
+    if [ "$freshclam" -eq 1 ]; then
+      info "更新 ClamAV 病毒碼（freshclam，第一次約 200 MB）"
+      if [ "$OS" = Linux ] && pgrep -x freshclam >/dev/null 2>&1; then
+        info "系統的 freshclam 服務已在自動更新病毒碼"
+      else
+        $SUDO freshclam --quiet && info "病毒碼已更新" || warn "病毒碼更新失敗（網路或下載次數限制），請稍後再執行：freshclam"
+      fi
+    else
+      info "略過下載病毒碼（--no-freshclam）"
+    fi
+  else
+    warn "沒有 ClamAV：網頁會拒絕上傳、剪片流程會停止（掃毒是必要的）"
+  fi
+  if [ "$with_db" -eq 1 ]; then
+    if pg_bin >/dev/null; then
+      scripts/db.sh init || warn "本機資料庫建立失敗（不影響剪片），可稍後執行 scripts/db.sh init"
+    else
+      warn "沒有 PostgreSQL，略過本機資料庫（不影響剪片）"
+    fi
+  fi
+}
+
 install_system() {
   say "1. 系統套件"
   if [ "$OS" = Darwin ]; then
@@ -62,7 +101,14 @@ install_system() {
     py_ok || pkgs+=(python@3.12)
     node_ok || pkgs+=(node)
     has pdftoppm || pkgs+=(poppler)
-    if [ ${#pkgs[@]} -gt 0 ]; then info "brew install ${pkgs[*]}"; brew install "${pkgs[@]}"; else info "ffmpeg、Python、Node.js、poppler 都已安裝"; fi
+    has clamscan || pkgs+=(clamav)
+    [ "$with_db" -eq 1 ] && ! pg_bin >/dev/null && pkgs+=(postgresql@16)
+    if [ ${#pkgs[@]} -gt 0 ]; then info "brew install ${pkgs[*]}"; brew install "${pkgs[@]}"; else info "ffmpeg、Python、Node.js、poppler、ClamAV 都已安裝"; fi
+    # Homebrew 的 ClamAV 需要先有 freshclam.conf 才能更新病毒碼
+    etc="$(brew --prefix 2>/dev/null)/etc/clamav"
+    if [ -f "$etc/freshclam.conf.sample" ] && [ ! -f "$etc/freshclam.conf" ]; then
+      sed '/^Example/d' "$etc/freshclam.conf.sample" > "$etc/freshclam.conf"
+    fi
     # Homebrew 的 ffmpeg 已不含 libass（燒錄字幕需要），改用完整版 ffmpeg-full
     if ! ffmpeg_full; then
       info "目前的 ffmpeg 缺少 libass／libx264，改裝 ffmpeg-full"
@@ -91,6 +137,8 @@ install_system() {
     has fc-list && fc-list :lang=zh-tw family 2>/dev/null | grep -qi "noto sans cjk" || pkgs+=(fonts-noto-cjk)
     has curl || pkgs+=(curl)
     has pdftoppm || pkgs+=(poppler-utils)
+    has clamscan || pkgs+=(clamav clamav-freshclam)
+    [ "$with_db" -eq 1 ] && ! pg_bin >/dev/null && pkgs+=(postgresql)
     if [ ${#pkgs[@]} -gt 0 ]; then
       info "apt-get install ${pkgs[*]}"
       $SUDO apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Use-Pty=0 "${pkgs[@]}" >/dev/null || warn "apt 安裝失敗，請手動安裝：${pkgs[*]}"
@@ -225,6 +273,30 @@ check() {
   m="$(ls models/ggml-*.bin 2>/dev/null | head -1)"
   [ -n "$m" ] && row ok "whisper model" "$m" || row opt "whisper model" "未下載（選用，同上）"
 
+  # 安全
+  if has clamscan; then
+    v="$(clamscan --version 2>/dev/null)"
+    case "$v" in
+      */*/*) row ok ClamAV "${v%%/*}，病毒碼 $(echo "$v" | cut -d/ -f3)" ;;
+      *) if [ -n "${CI:-}" ]; then row ok ClamAV "${v}（CI 使用測試病毒碼）"; else row bad ClamAV "${v}，還沒有病毒碼（執行 freshclam）"; fi ;;
+    esac
+  else row bad ClamAV "未安裝（上傳與剪片前的掃毒需要：brew install clamav／apt install clamav）"; fi
+  if [ -f data/postgres/data/PG_VERSION ]; then
+    if scripts/db.sh status >/dev/null 2>&1; then row ok PostgreSQL "本機資料庫執行中（不開網路連接埠）"
+    else row opt PostgreSQL "已建立但沒有在執行（scripts/db.sh start）"; fi
+  elif pg_bin >/dev/null; then row opt PostgreSQL "已安裝，尚未建立（scripts/db.sh init）"
+  else row opt PostgreSQL "未安裝（選用：記錄專案、掃毒結果、安全事件）"; fi
+  if [ -d .secrets ]; then
+    perm="$(stat -c %a .secrets 2>/dev/null || stat -f %Lp .secrets)"
+    [ "$perm" = 700 ] && row ok "金鑰資料夾" ".secrets/ 權限 700，不進版控" || row bad "金鑰資料夾" ".secrets/ 權限是 $perm，請執行 chmod 700 .secrets"
+  fi
+  if [ "$OS" = Darwin ]; then
+    fw="$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null)"
+    case "$fw" in *enabled*|*"State = 1"*) row ok "防火牆" "macOS 防火牆已開啟" ;;
+      *) row opt "防火牆" "macOS 防火牆沒有開啟（建議：系統設定 → 網路 → 防火牆）" ;; esac
+  elif has ufw && $SUDO -n ufw status 2>/dev/null | grep -q "Status: active"; then row ok "防火牆" "ufw 已開啟"
+  else row opt "防火牆" "無法確認（Linux 建議：sudo ufw default deny incoming && sudo ufw enable）"; fi
+
   echo
   if [ "$bad" -eq 0 ]; then
     printf '  \033[32m全部就緒！\033[0m試試：scripts/pipeline.sh input/你的影片.mp4\n'
@@ -239,5 +311,6 @@ if [ "$check_only" -eq 0 ]; then
   install_python
   install_node_tools
   install_whispercpp
+  install_security
 fi
 check

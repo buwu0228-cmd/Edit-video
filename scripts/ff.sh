@@ -25,6 +25,7 @@
 #   scripts/ff.sh deliver input/a.mp4 youtube shorts reels
 #   scripts/ff.sh deliver input/a.mp4 tiktok --fit crop
 set -euo pipefail
+{ # 先讀完整支腳本再執行（處理中更新程式也不會出錯）
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="4.40.8"
@@ -150,3 +151,5 @@ case "$cmd" in
     ensure
     tool "$cmd" "$@" ;;
 esac
+exit
+}

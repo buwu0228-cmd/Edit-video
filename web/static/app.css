@@ -26,6 +26,31 @@ button { cursor: pointer; }
 .seg a[aria-current="page"] { background: #fff; color: var(--ink); font-weight: 500; box-shadow: 0 1px 2px rgba(30,27,46,.12); }
 .seg a[aria-current="page"] .n { color: var(--accent); }
 .seg a[aria-disabled="true"] { opacity: .45; pointer-events: none; }
+.menu { display: flex; flex-wrap: wrap; gap: 2px; }
+.menu a { min-height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 12px; border-radius: 9px; color: var(--muted); text-decoration: none; font-size: 15px; position: relative; }
+.menu a:hover { background: var(--chip); color: var(--ink); }
+.menu a[aria-current="page"] { background: var(--accent-soft); color: #3730A3; font-weight: 500; }
+.menu svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: transparent; }
+.dot.ok { background: var(--ok); } .dot.warn { background: #F59E0B; } .dot.bad { background: var(--bad); }
+.page { padding: 24px; display: flex; flex-direction: column; gap: 18px; max-width: 1100px; margin: 0 auto; width: 100%; }
+.page h1 { margin: 0; font-size: 26px; }
+.page h2 { margin: 0 0 10px; font-size: 18px; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 14px; }
+.tbl th, .tbl td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.tbl th { color: var(--muted); font-weight: 500; }
+.dl2 { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; font-size: 14px; }
+.dl2 dt { color: var(--muted); } .dl2 dd { margin: 0; }
+.checks { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.checks li::before { content: "✓ "; color: var(--ok); font-weight: 700; }
+.sfx-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.sfx { display: flex; flex-direction: column; gap: 8px; }
+.sfx .row { justify-content: space-between; }
+.play { width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line2); background: #fff; display: inline-flex; align-items: center; justify-content: center; }
+.cats { display: flex; gap: 6px; flex-wrap: wrap; }
+.cats button { min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line2); background: #fff; }
+.cats button[aria-pressed="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
+code { background: var(--chip); padding: 1px 6px; border-radius: 6px; font-size: 13px; }
 .link { min-height: 40px; display: flex; align-items: center; font-size: 14px; }
 
 /* 共用元件 */

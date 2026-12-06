@@ -37,3 +37,8 @@ models/
 
 # Python 快取
 __pycache__/
+
+# 本機資料庫與金鑰（不進版控、不上雲端）
+data/
+.secrets/
+assets/sfx/library/

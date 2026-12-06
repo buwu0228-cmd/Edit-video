@@ -4,6 +4,7 @@
 # 例：scripts/auto-subtitle.sh input/a.mp4 medium
 # 想先校對字幕再燒錄，請分開執行 transcribe.py 與 burn-subs.sh
 set -euo pipefail
+{ # 先讀完整支腳本再執行（處理中更新程式也不會出錯）
 in="$1"
 model="${2:-small}"
 name="$(basename "${in%.*}")"
@@ -16,3 +17,5 @@ if [ -x "$VENV/bin/python" ]; then PY="${PYTHON:-$VENV/bin/python}"; else PY="${
 
 "$PY" "$dir/transcribe.py" "$in" --model "$model" --out "$srt"
 "$dir/burn-subs.sh" "$in" "$srt" "$out"
+exit
+}

@@ -17,6 +17,7 @@
 #
 # 色碼例如 "#ff5a36"。片頭、片尾為 1920x1080；bookend 會自動縮放成影片的解析度（加黑邊）。
 set -euo pipefail
+{ # 先讀完整支腳本再執行（處理中更新程式也不會出錯）
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MOTION="$ROOT/motion"
@@ -144,3 +145,5 @@ case "$cmd" in
 
   *) usage ;;
 esac
+exit
+}

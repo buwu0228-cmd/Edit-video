@@ -28,7 +28,7 @@ jobs:
         run: shellcheck -S warning scripts/*.sh tests/*.sh
 
       - name: Python 語法
-        run: python3 -m py_compile scripts/*.py web/server.py tests/mock/faster_whisper/__init__.py
+        run: python3 -m py_compile scripts/*.py web/*.py tests/mock/faster_whisper/__init__.py
 
   test:
     name: 端對端測試（${{ matrix.os }}）

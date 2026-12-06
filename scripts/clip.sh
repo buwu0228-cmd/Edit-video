@@ -30,6 +30,7 @@
 # 時間軸與工作檔存在專案的 .makemyclip/ 資料夾；clean 之後可以用
 # `clip.sh timeline undo`、`clip.sh ui` 繼續手動調整，再重新匯出。
 set -euo pipefail
+{ # 先讀完整支腳本再執行（處理中更新程式也不會出錯）
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="0.6.2"
@@ -149,3 +150,5 @@ case "$cmd" in
     exec "${CLIP[@]}" "$@"
     ;;
 esac
+exit
+}
