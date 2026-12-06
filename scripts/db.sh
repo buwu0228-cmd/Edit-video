@@ -50,7 +50,7 @@ running() { [ -f "$DATA/postmaster.pid" ] && pg pg_ctl -D "$DATA" status >/dev/n
 start() {
   running && { echo "資料庫已在執行"; return; }
   pg pg_ctl -D "$DATA" -l "$LOG" -w -o "-c listen_addresses='' -c unix_socket_directories='$RUN' -c unix_socket_permissions=0700" start >/dev/null
-  echo "資料庫已啟動（只用本機 socket：$RUN，沒有開網路連接埠）"
+  echo "資料庫已啟動（只用本機 socket：${RUN}，沒有開網路連接埠）"
 }
 
 write_env() {
@@ -83,7 +83,7 @@ case "$cmd" in
   start) [ -f "$DATA/PG_VERSION" ] || die "還沒建立，請先執行 scripts/db.sh init"; start ;;
   stop) running && pg pg_ctl -D "$DATA" -m fast stop >/dev/null && echo "已停止" || echo "資料庫沒有在執行" ;;
   status)
-    if running; then echo "執行中（socket：$RUN；網路連接埠：無）"; else echo "沒有在執行"; fi
+    if running; then echo "執行中（socket：${RUN}；網路連接埠：無）"; else echo "沒有在執行"; fi
     "$ROOT/.venv/bin/python" "$ROOT/scripts/db.py" status 2>/dev/null || python3 "$ROOT/scripts/db.py" status ;;
   psql) exec ${RUNAS[@]+"${RUNAS[@]}"} "$BIN/psql" -h "$RUN" -U "$DBUSER" "$DBNAME" ;;
   backup)

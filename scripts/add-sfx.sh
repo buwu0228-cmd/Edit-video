@@ -34,6 +34,6 @@ graph+="${mix}amix=inputs=$((n + 1)):duration=first:normalize=0:dropout_transiti
 
 ffmpeg -hide_banner -y -i "$in" -i "$sfx" -filter_complex "$graph" \
   -map 0:v -map "[a]" -c:v copy -c:a aac -b:a 192k -movflags +faststart "$out"
-echo "已輸出：$out（$n 個音效）" >&2
+echo "已輸出：${out}（$n 個音效）" >&2
 exit
 }

@@ -288,7 +288,7 @@ check() {
   else row opt PostgreSQL "未安裝（選用：記錄專案、掃毒結果、安全事件）"; fi
   if [ -d .secrets ]; then
     perm="$(stat -c %a .secrets 2>/dev/null || stat -f %Lp .secrets)"
-    [ "$perm" = 700 ] && row ok "金鑰資料夾" ".secrets/ 權限 700，不進版控" || row bad "金鑰資料夾" ".secrets/ 權限是 $perm，請執行 chmod 700 .secrets"
+    [ "$perm" = 700 ] && row ok "金鑰資料夾" ".secrets/ 權限 700，不進版控" || row bad "金鑰資料夾" ".secrets/ 權限是 ${perm}，請執行 chmod 700 .secrets"
   fi
   if [ "$OS" = Darwin ]; then
     fw="$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null)"
