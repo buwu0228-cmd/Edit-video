@@ -54,7 +54,7 @@ jobs:
           python-version: "3.12"
 
       - name: 快取 pip 與 npx 下載
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/pip
