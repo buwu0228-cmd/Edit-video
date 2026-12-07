@@ -1103,7 +1103,8 @@ function helpPage() {
         <li>第一次使用要安裝 Ollama 並執行 <code>ollama pull qwen2.5:7b</code>。沒有 Ollama 時，有簡報就依換頁產生章節。</li></ul></div>
       <div class="card"><h2>長影片的建議</h2><ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
         <li>處理時間約影片長度的 0.5～2 倍；處理中可以關掉瀏覽器。</li>
-        <li>硬碟請預留原始檔約 5 倍空間。</li>
+        <li>單一檔案上限 50 GB（可用環境變數 <code>MAX_UPLOAD_GB</code> 調整）；硬碟請預留原始檔約 5 倍空間。</li>
+        <li>完整操作說明、各平台大小限制見專案裡的 <code>docs/使用說明.md</code>。</li>
         <li>先校對字幕、確認換頁，再調整剪靜音門檻，不用重新聽寫。</li>
         <li>Shorts、Reels 等有長度上限，超過會自動略過。</li></ul></div>
       <div class="card"><h2>安全</h2><ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
