@@ -243,6 +243,8 @@ class Job:
                 cmd += ["--transcript", str(out / "transcript.srt")]
         if en[2] and start <= 3:
             cmd += ["--slides", str(ROOT / self.d["pdf"]), "--pip-pos", o["pip_pos"], "--pip-size", str(o["pip_size"])]
+            if (self.d.get("speaker") or {}).get("status") == "done" and (out / "speaker-track.json").exists():
+                cmd += ["--speaker-track", str(out / "speaker-track.json")]
             if self.d.get("slide_times_edited"):
                 cmd += ["--slide-times", str(out / "slide-times.txt")]
         if en[3] and start <= 4:
@@ -456,6 +458,69 @@ class Job:
         self.d["meta"] = meta
         self.save()
 
+    # 講者追蹤：在編輯頁框一次，追蹤整支影片，子母畫面只顯示講者
+    def start_speaker(self, box, at: float):
+        try:
+            box = [float(x) for x in box]
+            at = float(at)
+        except (TypeError, ValueError):
+            raise ValueError("框選資料格式錯誤")
+        if len(box) != 4 or not (0 <= box[0] < 1 and 0 <= box[1] < 1 and box[2] >= 0.02 and box[3] >= 0.02
+                                 and box[0] + box[2] <= 1.001 and box[1] + box[3] <= 1.001):
+            raise ValueError("框太小或超出畫面")
+        if not self.enabled()[2]:
+            raise ValueError("要搭配簡報（子母畫面）才需要框選講者")
+        with Job.lock:
+            if self.d["status"] == "running":
+                raise ValueError("影片處理中，完成後再框選講者")
+            if (self.d.get("speaker") or {}).get("status") == "running":
+                raise ValueError("講者追蹤正在進行中")
+            self.d["speaker"] = {"box": [round(x, 4) for x in box], "at": round(at, 2), "status": "running",
+                                 "progress": 0, "started": time.time(), "error": ""}
+            self.save()
+        threading.Thread(target=self._run_speaker, daemon=True).start()
+
+    def _run_speaker(self):
+        sp = self.d["speaker"]
+        tmp = self.outdir / "speaker-track.part.json"
+        cmd = [PY, str(ROOT / "scripts" / "speaker_track.py"), str(self.input_for(3)),
+               "--box", ",".join(str(x) for x in sp["box"]), "--at", str(sp["at"]), "-o", str(tmp)]
+        err = []
+        try:
+            p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            for line in p.stderr:
+                m = re.match(r"追蹤講者 (\d+)%", line)
+                if m:
+                    sp["progress"] = int(m.group(1)) / 100
+                elif line.strip():
+                    err.append(line.strip())
+            code = p.wait()
+        except OSError as e:
+            code, err = 1, [str(e)]
+        if code == 0 and tmp.exists():
+            tmp.replace(self.outdir / "speaker-track.json")
+            sp.update(status="done", progress=1)
+        else:
+            tmp.unlink(missing_ok=True)
+            sp.update(status="failed", error=next((l for l in reversed(err) if l.startswith("錯誤")), err[-1] if err else "追蹤失敗"))
+        sp["ended"] = time.time()
+        self.save()
+
+    def speaker_view(self) -> dict:
+        sp = dict(self.d.get("speaker") or {})
+        f = self.outdir / "speaker-track.json"
+        if sp.get("status") == "done" and f.exists():
+            try:
+                t = json.loads(f.read_text(encoding="utf-8"))
+                step = max(1, len(t["samples"]) // 3000)
+                pstep = max(1, len(t["path"]) // 6000)
+                sp["track"] = {k: t[k] for k in ("video", "crop", "found_ratio", "lost", "elapsed")}
+                sp["track"]["samples"] = t["samples"][::step]
+                sp["track"]["path"] = t["path"][::pstep]
+            except (OSError, ValueError, KeyError):
+                pass
+        return sp
+
     def metadata(self):
         try:
             m = json.loads((self.outdir / "metadata.json").read_text(encoding="utf-8"))
@@ -473,7 +538,7 @@ class Job:
         out = []
         if self.outdir.exists():
             for f in sorted(self.outdir.iterdir()):
-                if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".srt", ".txt", ".json") and f.name not in ("log.txt", "job.json"):
+                if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".srt", ".txt", ".json") and f.name not in ("log.txt", "job.json") and not f.name.startswith("speaker-track"):
                     out.append({"name": f.name, "size": f.stat().st_size})
         return out
 
@@ -493,6 +558,7 @@ class Job:
         v["outputs"] = self.outputs()
         v["confirms"] = self.confirms()
         v["meta"] = self.d.get("meta")
+        v["speaker"] = {k: (self.d.get("speaker") or {}).get(k) for k in ("status", "progress", "error", "box", "at")}
         v["metadata"] = self.metadata()
         if full:
             v["log"] = self.log[-200:] if self.log else self._saved_log()
@@ -546,6 +612,8 @@ def load_jobs():
             if d.get("status") == "running":  # 伺服器重新啟動前沒跑完
                 d["status"] = "failed"
                 d["error"] = "伺服器重新啟動，處理被中斷"
+            if (d.get("speaker") or {}).get("status") == "running":
+                d["speaker"].update(status="failed", error="伺服器重新啟動，追蹤被中斷")
             if (d.get("meta") or {}).get("status") == "running":
                 d["meta"].update(status="failed", error="伺服器重新啟動，產生被中斷")
             JOBS[d["id"]] = Job(d)
@@ -778,6 +846,8 @@ class Handler(BaseHTTPRequestHandler):
             if sub == "/subs":
                 return self.send_json({"cues": read_srt(j.outdir / "transcript.srt"),
                                        "edited": bool(j.d.get("transcript_edited"))})
+            if sub == "/speaker":
+                return self.send_json(j.speaker_view())
             if sub == "/cut":  # 目前的剪輯時間軸（原始影片時間）
                 return self.send_json({"chunks": cut_chunks(j.outdir / "work" / "cut.json")})
             if sub == "/media/source":  # 編輯頁預覽：原始影片時間（有預覽小檔就用小檔）
@@ -817,6 +887,14 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/sfx/upload":
                 return self.upload_sfx(q.get("name", [""])[0], q.get("license", [""])[0],
                                        q.get("category", [""])[0])
+            m = re.fullmatch(r"/api/jobs/([^/]+)/speaker", p)
+            if m:
+                j = self.job(m.group(1))
+                if not j:
+                    return
+                body = self.read_json()
+                j.start_speaker(body.get("box"), body.get("at", 0))
+                return self.send_json(j.speaker_view())
             m = re.fullmatch(r"/api/jobs/([^/]+)/metadata", p)
             if m:
                 j = self.job(m.group(1))
@@ -1074,6 +1152,17 @@ class Handler(BaseHTTPRequestHandler):
             shutil.rmtree(j.outdir, ignore_errors=True)
             del JOBS[j.id]
             db.delete_job(j.id)
+            return self.send_json({"ok": True})
+        m = re.fullmatch(r"/api/jobs/([^/]+)/speaker", p)
+        if m:
+            j = self.job(m.group(1))
+            if not j:
+                return
+            if (j.d.get("speaker") or {}).get("status") == "running":
+                return self.error("追蹤進行中，請等它完成", 409)
+            (j.outdir / "speaker-track.json").unlink(missing_ok=True)
+            j.d["speaker"] = None
+            j.save()
             return self.send_json({"ok": True})
         m = re.fullmatch(r"/api/sfx/([\w\-]+)", p)
         if m:

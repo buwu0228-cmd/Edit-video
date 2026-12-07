@@ -118,6 +118,7 @@ edit-video/
 │   ├── denoise.sh      # 去除聲音雜音
 │   ├── slides.py       # PDF 簡報＋講者子母畫面
 │   ├── slide_sync.py   # 自動判斷換頁時間
+│   ├── speaker_track.py # 講者框選後自動追蹤（子母畫面裁切）
 │   ├── srt_remap.py    # 字幕時間換算（原始影片 → 剪掉靜音後）
 │   ├── web.sh          # 開啟網頁介面
 │   ├── scan.py / scan.sh # ClamAV 掃毒（快取、大檔分段）
@@ -144,7 +145,7 @@ edit-video/
 │   ├── index.html          # 預覽用（依序播放三個模板）
 │   ├── compositions/       # intro / lower-third / end-card 模板
 │   └── assets/             # GSAP、Noto Sans TC 字型
-├── requirements.txt    # Python 套件（faster-whisper、opencc、auto-editor、psycopg）
+├── requirements.txt    # Python 套件（faster-whisper、opencc、auto-editor、psycopg、OpenCV）
 ├── .gitignore
 └── README.md
 ```
@@ -301,6 +302,25 @@ scripts/slides.py input/talk.mp4 slides.pdf times.txt --pip-pos br --pip-size 0.
 | `--bg` | 投影片比例不是 16:9 時的底色 | `black` |
 
 時間表有錯時（頁碼超出、時間倒退、超過影片長度）會指出是第幾行。一鍵流程中，簡報合成排在剪靜音之前，所以時間表要對照原始影片填寫。
+
+#### 講者框選與自動追蹤
+
+子母畫面預設放整個攝影機畫面。講者只佔畫面一小部分（例如站在講台旁）時，可以框一次講者，讓子母畫面只顯示他，他走動時鏡頭也會自動跟著。
+
+- **網頁**：進階編輯 →「講者」分頁 → 拖到講者清楚出現的時間 → 在畫面上拖曳框住講者 → 「開始追蹤」。完成後，時間軸的「講者」軌綠色是找到、黃色是跟丟。播放時，虛線框就是子母畫面會顯示的範圍。確認後按「套用並從簡報重新處理」。
+- **指令**：
+
+```bash
+scripts/speaker_track.py input/talk.mp4 --box 0.55,0.2,0.3,0.6 --at 83 -o output/talk/speaker-track.json
+scripts/pipeline.sh input/talk.mp4 --slides slides.pdf --speaker-track output/talk/speaker-track.json
+```
+
+`--box` 是 x、y、寬、高，用 0～1 的比例表示；`--at` 是框選時的影片時間（秒）。程式從這個時間往後、往前各追一次：
+
+- **追蹤**：每秒分析 4 張縮小的畫面，用 OpenCV CSRT 追蹤。每張都會比對顏色分佈，判斷是不是框選的那個人；不像就算跟丟，再用框選時的外觀在整個畫面重新找回來。測試中，旁邊站著一個長得很像的人，也沒有認錯。
+- **鏡頭移動**：像攝影師一樣，講者在中間一小塊範圍內走動時鏡頭不動，走出去才平滑跟上。跟丟時鏡頭停在最後看到的位置。
+- **只用來裁切子母畫面**：講者全螢幕的時段照樣顯示完整畫面。框是直的時，子母畫面高度最多佔畫面的 55%。
+- **速度**：約影片長度的 1/10（1080p、4 核心：3 分鐘 16 秒，65 分鐘約 6 分鐘）。
 
 #### 自動判斷換頁時間
 

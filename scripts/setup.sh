@@ -13,7 +13,7 @@
 # 會安裝：
 #   系統   ffmpeg、Python 3、Noto Sans CJK 中文字型、poppler（PDF 簡報用；macOS 另含 Node.js）、
 #          ClamAV（掃毒）、PostgreSQL（本機資料庫，不開網路連接埠）
-#   Python 專案內的 .venv：faster-whisper、opencc、auto-editor（requirements.txt）
+#   Python 專案內的 .venv：faster-whisper、opencc、auto-editor、OpenCV（requirements.txt）
 #   Node   HyperFrames 渲染用的 Chrome、ffmpeg-skill（裝到 .claude/skills/）
 #
 # 支援 macOS（Homebrew）與 Debian／Ubuntu（apt）；其他系統請依檢查結果手動安裝缺少的項目。
@@ -239,6 +239,8 @@ check() {
     for m in faster_whisper opencc; do
       "$VENV/bin/python" -c "import $m" 2>/dev/null && row ok "$m" "（.venv）" || row bad "$m" "未安裝（Whisper 字幕需要）"
     done
+    "$VENV/bin/python" -c "import cv2; cv2.TrackerCSRT_create" 2>/dev/null && row ok OpenCV "$("$VENV/bin/python" -c 'import cv2; print(cv2.__version__)')（.venv，講者追蹤）" \
+      || row bad OpenCV "未安裝（講者追蹤需要；pip install opencv-contrib-python-headless）"
     [ -x "$VENV/bin/auto-editor" ] && row ok auto-editor "$("$VENV/bin/auto-editor" --version 2>/dev/null)（.venv）" || row bad auto-editor "未安裝（剪靜音需要）"
   else
     row bad ".venv" "未建立（Whisper 字幕、剪靜音需要）"

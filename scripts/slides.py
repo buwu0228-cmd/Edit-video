@@ -16,6 +16,8 @@
 例：
     python3 scripts/slides.py input/talk.mp4 slides.pdf times.txt
     python3 scripts/slides.py input/talk.mp4 slides.pdf times.txt --pip-pos br --pip-size 0.25
+    python3 scripts/slides.py input/talk.mp4 slides.pdf times.txt --speaker-track speaker-track.json
+      （子母畫面只顯示追蹤到的講者，見 scripts/speaker_track.py；講者全螢幕的時段不裁切）
 
 需要 poppler（pdftoppm、pdfinfo）：scripts/setup.sh 會安裝。
 """
@@ -99,14 +101,18 @@ def parse_times(path: Path, pages: int, duration: float):
 def probe(path: Path) -> dict:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries",
-         "format=duration:stream=codec_type,width,height,r_frame_rate", "-of", "json", str(path)],
+         "format=duration:stream=codec_type,width,height,r_frame_rate:stream_side_data=rotation", "-of", "json", str(path)],
         capture_output=True, text=True, check=True).stdout
     info = json.loads(out)
     v = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
     if v is None:
         die(f"{path} 沒有影像")
     num, den = (int(x) for x in v["r_frame_rate"].split("/"))
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    if any(abs(int(x.get("rotation", 0))) in (90, 270) for x in v.get("side_data_list", [])):
+        w, h = h, w
     return {
+        "w": w, "h": h,
         "duration": float(info["format"]["duration"]),
         "fps": v["r_frame_rate"] if den else "30",
         "fps_float": num / den if den else 30.0,
@@ -139,6 +145,29 @@ def enable_expr(segs, want) -> str:
     return "+".join(parts) if parts else "0"
 
 
+def speaker_crop(track: Path, info: dict, tmp: Path) -> str:
+    """追蹤結果 → 會跟著講者移動的裁切濾鏡（sendcmd 依時間改 crop 的位置）。"""
+    if not track.exists():
+        die(f"找不到講者追蹤結果：{track}")
+    try:
+        d = json.loads(track.read_text(encoding="utf-8"))
+        tw, th = d["video"]["w"], d["video"]["h"]
+        cw, ch, path = d["crop"]["w"], d["crop"]["h"], d["path"]
+    except (ValueError, KeyError, TypeError):
+        die(f"講者追蹤結果格式不對：{track}")
+    if abs(d["video"].get("duration", 0) - info["duration"]) > 2.0:
+        die("講者追蹤結果和這支影片長度不同（可能是別支影片的），請重新框選講者")
+    sx, sy = info["w"] / tw, info["h"] / th   # 降噪、對齊後解析度相同；不同時按比例換算
+    cw2, ch2 = int(cw * sx) // 2 * 2, int(ch * sy) // 2 * 2
+    pts = [(t, min(int(x * sx) // 2 * 2, info["w"] - cw2), min(int(y * sy) // 2 * 2, info["h"] - ch2)) for t, x, y in path]
+    cmds = tmp / "speaker.cmd"
+    cmds.write_text("".join(f"{t:.2f} crop@spk x {x}, crop@spk y {y};\n" for t, x, y in pts[1:]), encoding="utf-8")
+    found = d.get("found_ratio")
+    print(f"子母畫面只顯示講者（裁切 {cw2}x{ch2}，追蹤到 {found:.0%} 的時間）", file=sys.stderr)
+    first = f"sendcmd=f='{cmds}'," if len(pts) > 1 else ""
+    return f"{first}crop@spk=w={cw2}:h={ch2}:x={pts[0][1]}:y={pts[0][2]},"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="PDF 簡報＋講者影片 → 子母畫面",
@@ -154,6 +183,7 @@ def main() -> int:
     ap.add_argument("--margin", type=int, default=32, help="講者畫面離邊緣的距離，像素（預設 32）")
     ap.add_argument("--border", type=int, default=4, help="講者畫面的白框粗細，0 為不加框（預設 4）")
     ap.add_argument("--bg", default="black", help="投影片比例不同時的底色（預設 black）")
+    ap.add_argument("--speaker-track", type=Path, help="講者追蹤結果（speaker_track.py），子母畫面只顯示講者")
     args = ap.parse_args()
 
     for tool in ("ffmpeg", "ffprobe", "pdftoppm", "pdfinfo"):
@@ -204,11 +234,14 @@ def main() -> int:
         full_on = enable_expr(segs, lambda p: p is None)
         pip_on = enable_expr(segs, lambda p: p is not None)
         border = f",pad=iw+{2 * b}:ih+{2 * b}:{b}:{b}:color=white" if b else ""
+        spk = speaker_crop(args.speaker_track, info, Path(td)) if args.speaker_track else ""
         chains += [
             f"{''.join(labels)}concat=n={len(segs)}:v=1:a=0,settb=AVTB,setpts=PTS-STARTPTS[slides]",
             f"[0:v]fps={fps},setpts=PTS-STARTPTS,split=2[v1][v2]",
             f"[v1]scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[full]",
-            f"[v2]scale={pw}:-2,setsar=1{border}[pip]",
+            # 框選講者時常是直的：寬度照 --pip-size，但高度最多畫面的 55%，避免超出畫面
+            (f"[v2]{spk}scale={pw}:{int(H * 0.55) // 2 * 2}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1{border}[pip]"
+             if spk else f"[v2]scale={pw}:-2,setsar=1{border}[pip]"),
             f"[slides][full]overlay=0:0:enable='{full_on}'[base]",
             f"[base][pip]overlay=x={x}:y={y}:enable='{pip_on}',format=yuv420p[out]",
         ]

@@ -192,6 +192,43 @@ t_slide_sync_srt() { # 閒聊多、關鍵字少：要在提到新主題時才換
   .venv/bin/python scripts/slide_sync.py "$T/gray.mp4" tests/fixtures/slides-zh.pdf --srt tests/fixtures/lecture-sparse.srt -o "$T/sparse.txt"
   expect_cues "$T/sparse.txt" "1@0.0 2@3.5 3@6.5 4@9.5"
 }
+t_speaker_track() { # 框一次講者：自動追蹤、離開畫面時標成跟丟、不認錯旁邊相似的人；子母畫面只顯示講者
+  ffmpeg -v error -y -f lavfi -i "gradients=s=1280x720:d=40:r=30:speed=0.0001:c0=0x334455:c1=0x887766:x0=0:y0=0:x1=1280:y1=720" \
+    -f lavfi -i "testsrc=s=140x320:r=30:d=40" -f lavfi -i "smptebars=s=140x320:r=30:d=40" -f lavfi -i "sine=f=300:d=40" \
+    -filter_complex "[0][2]overlay=x=980:y=300[b];[b][1]overlay=x='if(between(t,20,25),W+10,200+500*(0.5+0.5*sin(t/2)))':y='280+20*sin(t)'[v]" \
+    -map "[v]" -map 3:a -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -shortest "$T/spk.mp4"
+  .venv/bin/python scripts/speaker_track.py "$T/spk.mp4" --box 0.15625,0.3597,0.125,0.4722 --at 10 -o "$T/spk.json" 2>/dev/null
+  python3 - "$T/spk.json" <<'PY' || fail_with "追蹤結果不對" || return 1
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+err, wrong, missed = [], [], []
+for t, x, y, ok in d["samples"]:
+    if 20 <= t < 25:
+        if ok: wrong.append(t)          # 講者不在畫面：不能把旁邊的人當成他
+    elif not ok:
+        missed.append(t)
+    else:
+        err.append(abs(x - (200 + 500 * (0.5 + 0.5 * math.sin(t / 2)) + 70) / 1280) * 1280)
+assert not wrong, ("認錯人", wrong)
+assert len(missed) <= 2, ("沒追到", missed)
+assert max(err) < 40, ("位置誤差", max(err))
+assert len(d["lost"]) == 1 and abs(d["lost"][0][0] - 20) <= 0.5 and abs(d["lost"][0][1] - 25) <= 0.5, d["lost"]
+assert d["crop"] == {"w": 160, "h": 338}, d["crop"]   # 框 0.125×0.4722 的 1280x720，取偶數
+def cam_x(t):  # 路徑只記錄有移動的時間點
+    return [p[1] for p in d["path"] if p[0] <= t][-1]
+xs = [cam_x(20.5 + k * 0.5) for k in range(9)]
+assert max(xs) - min(xs) <= 2, ("跟丟時鏡頭要停住", xs)
+PY
+  printf '0:00 1\n0:15 2\n' > "$T/spk-times.txt"
+  .venv/bin/python scripts/slides.py "$T/spk.mp4" tests/fixtures/slides-zh.pdf "$T/spk-times.txt" --speaker-track "$T/spk.json" \
+    -o "$T/spk-pip.mp4" 2>"$T/spk-pip.err" >/dev/null || { tail -3 "$T/spk-pip.err" >&2; return 1; }
+  expect_contains "$T/spk-pip.err" "子母畫面只顯示講者（裁切 160x338"
+  expect_near "$(dur "$T/spk-pip.mp4")" 40 0.2
+  # 錯誤的框、別支影片的追蹤結果都要擋下
+  ! .venv/bin/python scripts/speaker_track.py "$T/spk.mp4" --box 0.9,0.1,0.5,0.5 --at 1 -o "$T/x.json" 2>/dev/null || fail_with "超出畫面的框沒擋下" || return 1
+  ! .venv/bin/python scripts/slides.py "$T/a.mp4" tests/fixtures/slides-zh.pdf "$T/spk-times.txt" --speaker-track "$T/spk.json" -o "$T/x.mp4" 2>/dev/null \
+    || fail_with "別支影片的追蹤結果沒擋下"
+}
 t_slides_errors() {
   printf '0:05 9\n' > "$T/bad1.txt"
   if .venv/bin/python scripts/slides.py "$T/gray.mp4" "$T/slides.pdf" "$T/bad1.txt" -o "$T/x.mp4" 2>"$T/err.txt"; then fail_with "頁碼超出應該失敗"; fi
@@ -238,6 +275,15 @@ for r in json.load(sys.stdin)["rows"]: print("%d:%04.1f %s" % (r["time"] // 60, 
   expect_eq "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/jobs/$id/page/2.png")" 200
   expect_eq "$(curl -s -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-99' "$B/api/jobs/$id/files/final.mp4")" 206
   expect_eq "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/jobs/$id/files/..%2F..%2Fweb.log")" 403
+  # 講者框選：框太小擋下；框好後追蹤、可以清除
+  expect_contains <(curl -s "${H[@]}" -X PUT "$B/api/jobs/$id/speaker" -d '{"box":[0.1,0.1,0.01,0.5],"at":1}') "框太小"
+  expect_contains <(curl -s "${H[@]}" -X PUT "$B/api/jobs/$id/speaker" -d '{"box":[0.6,0.1,0.3,0.6],"at":2}') '"status": "running"'
+  for _ in $(seq 60); do [ "$(curl -s "$B/api/jobs/$id/speaker" | jq_ 'd.get("status")')" = running ] || break; sleep 0.5; done
+  expect_contains <(curl -s "$B/api/jobs/$id/speaker") '"found_ratio"'
+  expect_contains <(curl -s "$B/api/jobs/$id" | jq_ '[o["name"] for o in d["outputs"]]') "final.mp4"
+  ! curl -s "$B/api/jobs/$id" | grep -q "speaker-track.json" || fail_with "內部檔案出現在輸出清單"
+  expect_contains <(curl -s "${H[@]}" -X DELETE "$B/api/jobs/$id/speaker") '"ok": true'
+  [ ! -e "output/web/$id/speaker-track.json" ] || fail_with "清除後追蹤結果還在"
   # 標題與章節：完成後自動用本機 AI 產生；修改說明時擋掉 < >；可以單獨重新產生
   for _ in $(seq 60); do [ "$(curl -s "$B/api/jobs/$id" | jq_ '(d["meta"] or {}).get("status")')" = running ] || break; sleep 0.5; done
   curl -s "$B/api/jobs/$id" > "$T/job.json"
@@ -708,7 +754,8 @@ for g in "${groups[@]}"; do
              run "denoise.sh strong" t_denoise_strong ;;
     slides) run "slides.py 子母畫面與換頁時間" t_slides; run "slides.py 講者位置與大小" t_slides_pip_pos
             run "slides.py 時間表錯誤檢查" t_slides_errors
-            run "slide_sync.py 自動判斷換頁" t_slide_sync; run "slide_sync.py 用字幕、關鍵字少" t_slide_sync_srt ;;
+            run "slide_sync.py 自動判斷換頁" t_slide_sync; run "slide_sync.py 用字幕、關鍵字少" t_slide_sync_srt
+            run "speaker_track.py 框一次講者、自動追蹤、子母畫面只顯示講者" t_speaker_track ;;
     subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
     silence) run "cut-silence.sh 剪靜音" t_cut_silence; run "cut-silence.sh 靜音加速" t_cut_silence_speed
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;

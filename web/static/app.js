@@ -512,21 +512,22 @@ async function editPage(id, tab) {
   setNav("edit", id);
   $("#top-status").textContent = job.name;
   const hasSlides = job.enabled[2], hasSubs = job.enabled[4];
-  const ok = { slides: hasSlides, subs: hasSubs, cut: true };
+  const ok = { slides: hasSlides, speaker: hasSlides, subs: hasSubs, cut: true };
   if (!ok[tab]) tab = hasSlides ? "slides" : hasSubs ? "subs" : "cut";
   const busy = job.status === "running";
   const base = `/api/jobs/${encodeURIComponent(id)}`;
-  const [sl, sb, ct] = await Promise.all([
+  let [sl, sb, ct, sp] = await Promise.all([
     hasSlides ? api(`${base}/slides`) : { rows: [], pages: 0 },
     hasSubs ? api(`${base}/subs`) : { cues: [] },
     api(`${base}/cut`),
+    hasSlides ? api(`${base}/speaker`) : {},
   ]);
   const rows = sl.rows.map((r) => ({ ...r }));
   const cues = sb.cues.map((c) => ({ ...c }));
   let chunks = ct.chunks;          // 目前（或預覽中）的剪輯：[開始, 結束, 保留?]
   let skipCut = tab === "cut";     // 播放時跳過會剪掉的地方
   let dirty = false;
-  const crumbName = { slides: "搭配簡報 › 換頁時間", subs: "字幕 › 逐句校對", cut: "剪掉靜音 › 預覽與門檻" }[tab];
+  const crumbName = { slides: "搭配簡報 › 換頁時間", speaker: "搭配簡報 › 講者位置", subs: "字幕 › 逐句校對", cut: "剪掉靜音 › 預覽與門檻" }[tab];
   const weakCount = () => rows.filter((r) => r.weak).length;
 
   app.innerHTML = `
@@ -542,7 +543,8 @@ async function editPage(id, tab) {
         <div class="stage">
           <div class="screen">
             <video id="v" preload="metadata" src="${base}/media/source"></video>
-            ${hasSlides ? '<img class="pip" id="pip" alt="這時候的投影片">' : ""}
+            ${hasSlides && tab !== "speaker" ? '<img class="pip" id="pip" alt="這時候的投影片">' : ""}
+            ${hasSlides ? `<div class="boxlayer ${tab === "speaker" ? "drawing" : ""}" id="boxlayer"><div class="crop hidden" id="cropbox"></div><div class="sel hidden" id="sel"></div></div>` : ""}
             <div class="cap"><span id="cap" class="hidden"></span></div>
           </div>
           <div class="controls">
@@ -556,13 +558,14 @@ async function editPage(id, tab) {
         <section class="card timeline" aria-label="時間軸">
           <div class="track"><span class="lab">剪輯</span><div class="lane" id="lane-cut" style="height:18px"></div></div>
           ${hasSlides ? '<div class="track"><span class="lab">簡報</span><div class="lane" id="lane-slides"></div></div>' : ""}
+          ${hasSlides ? '<div class="track"><span class="lab">講者</span><div class="lane" id="lane-speaker" style="height:18px"></div></div>' : ""}
           ${hasSubs ? '<div class="track"><span class="lab">字幕</span><div class="lane" id="lane-subs" style="height:18px"></div></div>' : ""}
           <p class="muted" style="margin:0;font-size:12px">全部用原始影片的時間。剪輯軌的灰色是會剪掉的靜音，簡報軌的黃色是信心低的換頁。點時間軸可以跳過去。</p>
         </section>
       </div>
       <aside class="side card" style="max-width:460px;flex-basis:400px">
         <div class="tabs" role="tablist" aria-label="編輯項目">
-          ${[["slides", "簡報"], ["subs", "字幕"], ["cut", "剪輯"]].map(([k, n]) =>
+          ${[["slides", "簡報"], ["speaker", "講者"], ["subs", "字幕"], ["cut", "剪輯"]].map(([k, n]) =>
             `<button role="tab" aria-selected="${k === tab}" ${ok[k] ? "" : "disabled"} data-tab="${k}">${n}</button>`).join("")}
         </div>
         <div id="panel" style="display:flex;flex-direction:column;gap:12px;margin-top:14px"></div>
@@ -608,6 +611,17 @@ async function editPage(id, tab) {
         return `<div class="blk ${x.page === "-" ? "spk" : ""} ${x.weak ? "weak" : ""}" style="left:${pct(x.a)};width:${pct(b - x.a)}">${x.page === "-" ? "講者" : esc(x.page)}</div>`;
       }).join("") + '<div class="head"></div>';
     }
+    const lk = $("#lane-speaker");
+    if (lk) {
+      const tr = sp.track;
+      if (!tr) lk.innerHTML = `<div class="muted" style="padding:1px 6px;font-size:11px">${sp.status === "running" ? "追蹤中…" : "沒有框選講者：子母畫面顯示完整的攝影機畫面"}</div><div class="head"></div>`;
+      else {
+        const step = tr.samples.length > 1 ? tr.samples[1][0] - tr.samples[0][0] : 0.25;
+        const segs = [];
+        tr.samples.forEach(([t, , , f]) => { const l = segs[segs.length - 1]; if (l && l.f === !!f) l.b = t + step; else segs.push({ a: t, b: t + step, f: !!f }); });
+        lk.innerHTML = segs.map((x) => `<div class="blk ${x.f ? "found" : "weak"}" style="left:${pct(x.a)};width:${pct(x.b - x.a)}" title="${x.f ? "找到講者" : "跟丟：鏡頭停在最後看到的位置"}"></div>`).join("") + '<div class="head"></div>';
+      }
+    }
     const lb = $("#lane-subs");
     if (lb) lb.innerHTML = cues.map((c) => `<div class="blk sub" style="left:${pct(c.start)};width:${pct(c.end - c.start)}"></div>`).join("") + '<div class="head"></div>';
     $$(".lane").forEach((l) => (l.onclick = (e) => { const r = l.getBoundingClientRect(); seek(((e.clientX - r.left) / r.width) * dur()); }));
@@ -624,6 +638,7 @@ async function editPage(id, tab) {
     // 這時候的投影片
     let cur = -1;
     rows.forEach((r, i) => { if (r.time <= t + 0.01 && (cur < 0 || r.time >= rows[cur].time)) cur = i; });
+    drawCrop(t);
     const pip = $("#pip");
     if (pip) {
       const page = cur >= 0 ? rows[cur].page : "-";
@@ -641,6 +656,18 @@ async function editPage(id, tab) {
       const el = $(`#panel .item[data-i="${ci}"]`);
       if (el && !v.paused && !el.contains(document.activeElement)) el.scrollIntoView({ block: "nearest" });
     }
+  }
+
+  // 講者裁切範圍：播放時畫出子母畫面會顯示的地方
+  function drawCrop(t) {
+    const cb = $("#cropbox"), tr = sp.track;
+    if (!cb) return;
+    if (!tr || !tr.path.length) { cb.classList.add("hidden"); return; }
+    let lo = 0, hi = tr.path.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (tr.path[m][0] <= t) lo = m; else hi = m - 1; }
+    const [, x, y] = tr.path[lo], W = tr.video.w, H = tr.video.h;
+    Object.assign(cb.style, { left: (100 * x / W) + "%", top: (100 * y / H) + "%", width: (100 * tr.crop.w / W) + "%", height: (100 * tr.crop.h / H) + "%" });
+    cb.classList.remove("hidden");
   }
 
   const panel = $("#panel");
@@ -703,6 +730,70 @@ async function editPage(id, tab) {
     };
     var redraw = () => { draw(); drawLanes(); tick(); };
     draw();
+  } else if (tab === "speaker") {
+    let sel = sp.box ? { x: sp.box[0], y: sp.box[1], w: sp.box[2], h: sp.box[3], at: sp.at } : null;
+    const showSel = () => {
+      const el = $("#sel");
+      if (!sel || (sp.track && !sel.fresh)) { el.classList.add("hidden"); return; }   // 追蹤好後改看虛線框
+      Object.assign(el.style, { left: sel.x * 100 + "%", top: sel.y * 100 + "%", width: sel.w * 100 + "%", height: sel.h * 100 + "%" });
+      el.classList.remove("hidden");
+    };
+    const renderSp = () => {
+      const tr = sp.track, running = sp.status === "running";
+      panel.innerHTML = `
+        <p style="margin:0">讓子母畫面只顯示講者，而且他走動時會自動跟著他。</p>
+        <ol class="muted" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:4px">
+          <li>拖到講者清楚出現的時間</li><li>在畫面上拖曳，框住講者（頭到腰，左右留一點空間）</li><li>按「開始追蹤」，完成後再套用</li></ol>
+        <div class="kv"><span class="k">框選</span><span class="v" id="sp-box">${sel ? `在 ${fmt(sel.at)} 框選（寬 ${Math.round(sel.w * 100)}%、高 ${Math.round(sel.h * 100)}%）` : "還沒有框選"}</span></div>
+        <div class="row"><button class="btn primary" id="sp-track" ${!sel || running || busy ? "disabled" : ""}>開始追蹤</button>
+          ${sp.status ? `<button class="btn" id="sp-clear" ${running ? "disabled" : ""}>清除，改回完整畫面</button>` : ""}</div>
+        ${running ? `<div class="bar"><div style="width:${Math.max(3, Math.round((sp.progress || 0) * 100))}%"></div></div>
+          <p class="muted" style="margin:0">追蹤中 ${Math.round((sp.progress || 0) * 100)}%（約影片長度的 1/10，65 分鐘約 6 分鐘；可以離開這頁）</p>` : ""}
+        ${sp.status === "failed" ? `<div class="err">${esc(sp.error)}</div>` : ""}
+        ${tr ? `<div class="kv"><span class="k">結果</span><span class="v">${Math.round(tr.found_ratio * 100)}% 的時間找到講者，花了 ${mins(tr.elapsed)}</span></div>
+          ${tr.lost.length ? `<p class="muted" style="margin:0">跟丟的時段（鏡頭會停在最後看到的位置），點一下檢查：</p>
+            <div class="list">${tr.lost.slice(0, 50).map(([a, b], i) => `<button class="item lost" data-lost="${i}"><span class="num">${fmt(a)} – ${fmt(b)}</span><span class="muted">${mins(b - a)}</span></button>`).join("")}</div>`
+            : '<p class="muted" style="margin:0">整支影片都有找到講者。</p>'}
+          <p class="muted" style="margin:0">播放時，畫面上的虛線框就是子母畫面會顯示的範圍。不準的話換個時間重新框選。</p>
+          <div class="row">${saveBtn("套用並從簡報重新處理")}</div>` : ""}`;
+      $("#sp-track")?.addEventListener("click", async () => {
+        try { sp = await api(`${base}/speaker`, { method: "PUT", body: { box: [sel.x, sel.y, sel.w, sel.h], at: sel.at } }); renderSp(); drawLanes(); poll(); } catch (e) { toast(e.message, 4000); }
+      });
+      $("#sp-clear")?.addEventListener("click", async () => {
+        if (!confirm("清除講者框選？子母畫面會改回完整的攝影機畫面（要重新處理才會生效）。")) return;
+        try { await api(`${base}/speaker`, { method: "DELETE" }); sp = {}; sel = null; showSel(); renderSp(); drawLanes(); drawCrop(v.currentTime); } catch (e) { toast(e.message); }
+      });
+      $$("[data-lost]", panel).forEach((b) => b.addEventListener("click", () => { v.pause(); seek(tr.lost[+b.dataset.lost][0]); }));
+      $("#save")?.addEventListener("click", () => rerun(id, 3));
+    };
+    const poll = async () => {
+      while (sp.status === "running" && location.hash.includes("tab=speaker")) {
+        await new Promise((r) => setTimeout(r, 1500));
+        try { sp = await api(`${base}/speaker`); } catch { continue; }
+        renderSp();
+        if (sp.status !== "running") { if (sel) sel.fresh = false; showSel(); drawLanes(); drawCrop(v.currentTime); toast(sp.status === "done" ? "講者追蹤完成" : "講者追蹤失敗"); }
+      }
+    };
+    // 在畫面上拖曳框選
+    const layer = $("#boxlayer");
+    let start = null;
+    const pt = (e) => { const r = layer.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))]; };
+    layer.addEventListener("pointerdown", (e) => { v.pause(); start = pt(e); layer.setPointerCapture(e.pointerId); e.preventDefault(); });
+    layer.addEventListener("pointermove", (e) => {
+      if (!start) return;
+      const [x2, y2] = pt(e);
+      sel = { x: Math.min(start[0], x2), y: Math.min(start[1], y2), w: Math.abs(x2 - start[0]), h: Math.abs(y2 - start[1]), at: v.currentTime, fresh: true };
+      showSel();
+    });
+    layer.addEventListener("pointerup", () => {
+      if (!start) return;
+      start = null;
+      if (!sel || sel.w < 0.02 || sel.h < 0.02) { sel = sp.box ? { x: sp.box[0], y: sp.box[1], w: sp.box[2], h: sp.box[3], at: sp.at } : null; showSel(); return toast("框太小了，請拖曳框住講者"); }
+      renderSp();
+    });
+    showSel();
+    renderSp();
+    poll();
   } else if (tab === "subs") {
     let filter = "";
     const draw = () => {
@@ -1000,7 +1091,7 @@ function helpPage() {
       <div class="card"><h2>三步驟</h2><ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
         <li><b>開始</b>：放入影片（可加 PDF 簡報），勾選要做的事。檔案會先掃毒。</li>
         <li><b>處理流程</b>：看 8 個步驟的進度；點步驟看設定，可以只從某一步重跑。</li>
-        <li><b>進階編輯</b>：修改換頁時間、校對字幕、預覽剪掉的靜音；存檔後只重跑受影響的步驟。</li></ol></div>
+        <li><b>進階編輯</b>：修改換頁時間、框選講者（子母畫面自動跟著講者）、校對字幕、預覽剪掉的靜音；存檔後只重跑受影響的步驟。</li></ol></div>
       <div class="card"><h2>功能列</h2><dl class="dl2">
         <dt>專案</dt><dd>所有處理過的影片，可打開或刪除</dd>
         <dt>音效庫</dt><dd>換頁、片頭音效；只收經過驗證的音效</dd>

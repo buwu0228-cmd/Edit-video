@@ -16,6 +16,7 @@
 #                            結果存成 <輸出資料夾>/slide-times.txt，可修改後再用這個選項重跑
 #   --pip-pos tr|tl|br|bl    講者位置，預設 tr（右上，不擋字幕）
 #   --pip-size 比例          講者畫面寬度比例，預設 0.28
+#   --speaker-track 檔案     講者追蹤結果（scripts/speaker_track.py），子母畫面只顯示講者、跟著他移動
 # 剪靜音（Auto-Editor）
 #   --no-cut                 不剪靜音
 #   --threshold 門檻         多小聲算靜音，例如 4%（預設）
@@ -97,7 +98,7 @@ in="$1"; shift
 [ -f "$in" ] || die "找不到檔案：$in"
 
 denoise=""
-slides="" slide_times="" pip_pos="" pip_size=""
+slides="" slide_times="" pip_pos="" pip_size="" speaker_track=""
 cut=1 threshold="4%" margin="0.2s" cut_map=""
 subs=1 model="small" language="zh" srt="" transcript=""
 name="" role="" name_at=2 sfx_slide="" sfx_intro="" sfx_vol=0.5
@@ -112,6 +113,7 @@ while [ $# -gt 0 ]; do
     --slide-times) slide_times="$2"; shift 2 ;;
     --pip-pos) pip_pos="$2"; shift 2 ;;
     --pip-size) pip_size="$2"; shift 2 ;;
+    --speaker-track) speaker_track="$2"; shift 2 ;;
     --no-cut) cut=0; shift ;;
     --threshold) threshold="$2"; shift 2 ;;
     --margin) margin="$2"; shift 2 ;;
@@ -154,6 +156,7 @@ if [ -n "$slides$slide_times" ]; then
   [ -f "$slides" ] || die "找不到簡報：$slides"
   [ "${slide_times:-auto}" = auto ] || [ -f "$slide_times" ] || die "找不到時間表：$slide_times"
 fi
+[ -z "$speaker_track" ] || [ -f "$speaker_track" ] || die "找不到講者追蹤結果：$speaker_track"
 
 base="$(basename "${in%.*}")"
 outdir="${outdir:-output/$base}"
@@ -226,6 +229,7 @@ if [ -n "$slides" ]; then
     echo "換頁時間表：${slide_times}（不準的話修改後加上 --slide-times ${slide_times} 重跑）" >&2
   fi
   popts=(); [ -n "$pip_pos" ] && popts+=(--pip-pos "$pip_pos"); [ -n "$pip_size" ] && popts+=(--pip-size "$pip_size")
+  [ -n "$speaker_track" ] && popts+=(--speaker-track "$speaker_track")
   "$PY" "$DIR/slides.py" "$cur" "$slides" "$slide_times" -o "$work/00_slides.mp4" ${popts[@]+"${popts[@]}"} >&2
   cur="$work/00_slides.mp4"
 fi

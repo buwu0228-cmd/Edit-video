@@ -135,7 +135,7 @@ details.more .inner { display: flex; flex-direction: column; gap: 14px; padding:
 .controls { display: flex; align-items: center; justify-content: center; gap: 10px; color: #E5E7EB; flex-wrap: wrap; }
 .controls button { width: 44px; height: 44px; border-radius: 10px; border: 0; background: #252933; color: #E5E7EB; display: flex; align-items: center; justify-content: center; }
 .controls button.play { background: #fff; color: #111318; width: 52px; }
-.tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: 10px; background: var(--chip); }
+.tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); grid-auto-flow: column; gap: 4px; padding: 4px; border-radius: 10px; background: var(--chip); }
 .tabs button { min-height: 40px; border-radius: 8px; border: 0; background: transparent; }
 .tabs button[aria-selected="true"] { background: #fff; font-weight: 500; box-shadow: 0 1px 2px rgba(30,27,46,.12); }
 .list { display: flex; flex-direction: column; gap: 6px; max-height: 460px; overflow: auto; padding-right: 4px; }
@@ -168,3 +168,11 @@ details.more .inner { display: flex; flex-direction: column; gap: 14px; padding:
 .meta .chapters { margin: 6px 0 0; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
 .meta .chapters .num { display: inline-block; min-width: 64px; color: var(--accent); }
 .meta textarea { width: 100%; font: inherit; line-height: 1.6; padding: 10px; border: 1px solid var(--line, #E3E2EE); border-radius: 8px; resize: vertical; }
+
+/* 講者框選 */
+.boxlayer { position: absolute; inset: 0; pointer-events: none; }
+.boxlayer.drawing { pointer-events: auto; cursor: crosshair; touch-action: none; }
+.boxlayer .sel { position: absolute; border: 2px solid #FACC15; background: rgba(250, 204, 21, .12); border-radius: 2px; }
+.boxlayer .crop { position: absolute; border: 2px dashed #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.6); border-radius: 2px; }
+.lane .blk.found { background: #BBF7D0; }
+.item.lost { grid-template-columns: 1fr auto; text-align: left; font: inherit; cursor: pointer; }
