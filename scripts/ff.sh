@@ -20,6 +20,7 @@
 #   --fit pad|crop      比例不同時：pad 加黑邊（預設）、crop 裁切填滿
 #   --blur              比例不同時用模糊畫面當背景（代替黑邊）
 #   -d 資料夾           輸出資料夾（預設 output/）
+#   --reencode          一律重新編碼畫面（預設：影片已符合平台規格時，畫面直接複製、只校正音量）
 #
 # 例：
 #   scripts/ff.sh deliver input/a.mp4 youtube shorts reels
@@ -49,6 +50,28 @@ ensure() {
 }
 
 tool() { local t="$1"; shift; [ -f "$TOOLS/$t.py" ] || die "沒有這個工具：${t}（用 ff.sh list 查看）"; python3 "$TOOLS/$t.py" "$@"; }
+
+# 影片的畫面已經符合平台規格（不看音量），而且尺寸就是平台輸出的尺寸嗎？是的話不用重新編碼畫面
+video_ok_for() { # 影片 平台
+  python3 "$TOOLS/check.py" "$1" --platform "$2" --no-loudness --json 2>/dev/null | python3 -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from _platforms import PLATFORMS
+fr = PLATFORMS[sys.argv[2]]["frame"]
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+rows = {c["check"]: c for c in d.get("checks", [])}
+fails = [k for k, c in rows.items() if c.get("status") == "FAIL"]
+size = (rows.get("resolution") or {}).get("value")
+sys.exit(0 if d.get("status") == "completed" and not fails and "audio" in rows and "video codec" in rows
+         and size == "%dx%d" % (fr["w"], fr["h"]) else 1)' "$TOOLS" "$2"
+}
+# 平台的音量規格（LUFS、true peak）
+loudness_spec() {
+  python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from _platforms import PLATFORMS; s = PLATFORMS[sys.argv[2]]['spec']; print(s['lufs'], s['tp'])" "$TOOLS" "$1"
+}
 
 # 平台名稱 → export.py preset 與 check.py platform
 preset_for() {
@@ -110,12 +133,13 @@ case "$cmd" in
     [ $# -ge 2 ] || usage
     video="$1"; shift
     [ -f "$video" ] || die "找不到檔案：$video"
-    platforms=() fit="pad" blur=0 dir="output"
+    platforms=() fit="pad" blur=0 dir="output" reencode="${DELIVER_REENCODE:-0}"
     while [ $# -gt 0 ]; do
       case "$1" in
         --fit) fit="$2"; shift 2 ;;
         --blur) blur=1; shift ;;
         -d) dir="$2"; shift 2 ;;
+        --reencode) reencode=1; shift ;;
         -*) usage ;;
         *) platforms+=("$1"); shift ;;
       esac
@@ -134,7 +158,20 @@ case "$cmd" in
         [ "$blur" -eq 1 ] && opts+=(--fit pad --pad-fill blur)
       fi
       echo "▶ $p → $out" >&2
-      tool export "$video" "${opts[@]}" 2> >(grep -v '^\$ ' | sed 's/^/  /' >&2) >/dev/null
+      copied=0
+      # 只編碼一次：畫面已符合規格（例如剪片流程的 final.mp4 給 YouTube）時，畫面直接複製，只重做聲音
+      if [ "$p" != prores ] && [ "$reencode" != 1 ] && video_ok_for "$video" "$p"; then
+        read -r lufs tp < <(loudness_spec "$p")
+        echo "  畫面已符合 $p 規格：直接複製畫面（不重新編碼），只校正音量到 ${lufs} LUFS" >&2
+        rm -f "$out"
+        if tool loudness "$video" -I "$lufs" --tp "$tp" -o "$out" 2> >(grep -v '^\$ ' | sed 's/^/  /' >&2) >/dev/null && [ -s "$out" ]; then
+          copied=1
+        else
+          echo "  音量校正沒有成功，改成完整重新編碼" >&2
+          rm -f "$out"
+        fi
+      fi
+      [ "$copied" -eq 1 ] || tool export "$video" "${opts[@]}" 2> >(grep -v '^\$ ' | sed 's/^/  /' >&2) >/dev/null
       if [ "$p" != prores ]; then
         if tool check "$out" --platform "$p" >"$dir/${name}_${p}_check.txt" 2>&1; then
           echo "  規格檢查：通過" >&2

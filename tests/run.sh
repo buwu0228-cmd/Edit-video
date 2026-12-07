@@ -491,6 +491,21 @@ t_ff_deliver() {
   expect_eq "$(size "$T/deliver/a_shorts.mp4")" 1080x1920
   expect_contains "$T/deliver/a_shorts_check.txt" "0 failed"
 }
+t_ff_deliver_copy() { # 已經是 1080p H.264：畫面直接複製（只編碼一次），只校正音量；--reencode 才重新編碼
+  local vmd5
+  vmd5() { ffmpeg -v error -i "$1" -map 0:v -c copy -f md5 -; }
+  ffmpeg -v error -y -f lavfi -i testsrc2=s=1920x1080:r=30:d=8 -f lavfi -i "sine=f=440:d=8,volume=0.05" \
+    -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -shortest "$T/hd.mp4"
+  scripts/ff.sh deliver "$T/hd.mp4" youtube -d "$T/copy" 2>"$T/copy.log"
+  expect_contains "$T/copy.log" "直接複製畫面"
+  expect_eq "$(vmd5 "$T/copy/hd_youtube.mp4")" "$(vmd5 "$T/hd.mp4")" "畫面要完全相同"
+  expect_contains "$T/copy/hd_youtube_check.txt" "0 failed"
+  expect_contains "$T/copy/hd_youtube_check.txt" "PASS loudness"
+  expect_near "$(dur "$T/copy/hd_youtube.mp4")" 8.0 0.1
+  scripts/ff.sh deliver "$T/hd.mp4" youtube --reencode -d "$T/reenc" 2>"$T/reenc.log"
+  ! grep -q "直接複製畫面" "$T/reenc.log" || fail_with "--reencode 沒有重新編碼" || return 1
+  [ "$(vmd5 "$T/reenc/hd_youtube.mp4")" != "$(vmd5 "$T/hd.mp4")" ] || fail_with "--reencode 畫面沒變"
+}
 t_ff_check_fail() {
   # 9:16 平台檢查 16:9 影片應該失敗
   if scripts/ff.sh check "$T/a.mp4" shorts >"$T/chk.txt"; then fail_with "應該檢查不通過"; fi
@@ -700,7 +715,7 @@ for g in "${groups[@]}"; do
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;
     motion) run "HyperFrames lint" t_motion_lint; run "motion.sh 片頭" t_motion_intro
             run "motion.sh 人名條（透明）＋疊加" t_motion_lower_third; run "motion.sh 片尾＋片頭片尾拼接" t_motion_bookend ;;
-    ff) run "ff.sh probe" t_ff_probe; run "ff.sh deliver youtube＋shorts" t_ff_deliver; run "ff.sh check 偵測不合規格" t_ff_check_fail ;;
+    ff) run "ff.sh probe" t_ff_probe; run "ff.sh deliver youtube＋shorts" t_ff_deliver; run "ff.sh deliver 只編碼一次（畫面直接複製）" t_ff_deliver_copy; run "ff.sh check 偵測不合規格" t_ff_check_fail ;;
     clip) run "clip.sh clean 直式＋音量" t_clip_clean; run "clip.sh clean 匯出 FCPXML" t_clip_fcpxml ;;
     pipeline) run "pipeline.sh 完整流程" t_pipeline; run "pipeline.sh 降噪＋校對過的字幕" t_pipeline_srt
               run "pipeline.sh 簡報" t_pipeline_slides; run "pipeline.sh 簡報自動換頁" t_pipeline_slides_auto

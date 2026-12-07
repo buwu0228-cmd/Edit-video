@@ -444,7 +444,7 @@ scripts/ff.sh deliver input/a.mp4 shorts --fit crop       # 裁切填滿畫面
 scripts/ff.sh deliver input/a.mp4 prores                  # 輸出 ProRes 剪輯母帶
 ```
 
-`deliver` 會依平台調整解析度、編碼、色彩標記，把音量標準化到平台建議值（例如 -14 LUFS），再跑一次規格檢查。輸出檔為 `output/<檔名>_<平台>.mp4`，檢查報告為 `output/<檔名>_<平台>_check.txt`。
+`deliver` 會依平台調整解析度、編碼、色彩標記，把音量標準化到平台建議值（例如 -14 LUFS），再跑一次規格檢查。**影片的畫面已經符合平台規格、尺寸也相同時（例如 1080p 的 final.mp4 輸出 YouTube），畫面直接複製、只校正音量**，不重新編碼：57 分鐘的影片從 61 分鐘縮短到 8 分鐘，畫質零損失。加 `--reencode`（或環境變數 `DELIVER_REENCODE=1`）一律重新編碼。輸出檔為 `output/<檔名>_<平台>.mp4`，檢查報告為 `output/<檔名>_<平台>_check.txt`。
 
 支援平台：`youtube`、`shorts`、`reels`、`tiktok`、`x`、`linkedin`、`facebook`、`prores`。
 

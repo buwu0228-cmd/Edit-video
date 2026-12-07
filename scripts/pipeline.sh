@@ -39,6 +39,7 @@
 #   --platforms 平台,平台    預設 youtube；可用 youtube,shorts,reels,tiktok,x,linkedin,facebook,prores
 #                            超過平台長度上限的會略過並提醒（例如 Shorts 3 分鐘）
 #   --fit pad|crop / --blur   比例不同時的處理方式（預設 pad 加黑邊）
+#                            畫面已符合平台規格（例如 1080p 輸出 YouTube）時只校正音量、不重新編碼畫面
 #   --no-deliver             只輸出 final.mp4，不做平台輸出
 #   -o 資料夾                輸出資料夾（預設 output/<檔名>/）
 # 標題與章節（本機 AI：Ollama，講稿不出這台電腦）
