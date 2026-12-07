@@ -179,6 +179,15 @@ scripts/setup.sh --no-system          # 不用 brew／apt，只建 Python 環境
 
 其他系統（例如 Windows）請在 WSL 中執行，或依 `scripts/setup.sh --check` 的結果手動安裝缺少的項目。
 
+**Windows（Git Bash）只用字幕功能**：不必跑 `setup.sh`，安裝 ffmpeg 與 OpenCC 即可：
+
+```bash
+winget install --id Gyan.FFmpeg -e      # 8.0 以上的 full build，內建 whisper 濾鏡
+pip install opencc-python-reimplemented
+```
+
+開著「智慧型應用程式控制」的 Windows 會封鎖 faster-whisper 的 DLL，`transcribe.py` 偵測到後會自動改用 ffmpeg 內建的 whisper，不需要關閉這個安全設定。
+
 ## 使用方式
 
 所有腳本都在專案根目錄執行。不指定輸出路徑時，結果會存到 `output/`。
@@ -513,6 +522,7 @@ python3 scripts/transcribe.py input/a.mp4
 | `--max-chars` | 每行最多字數，`0` 為不換行 | `18` |
 | `--no-traditional` | 不要轉成繁體中文 | 預設會轉繁體 |
 | `--device` | `cpu` / `cuda` / `auto` | `auto` |
+| `--backend` | 聽寫引擎：`faster-whisper`、`ffmpeg`（ffmpeg 8.0 以上內建的 whisper.cpp）、`auto`；也可用環境變數 `WHISPER_BACKEND` | `auto` |
 | `--out` | 輸出路徑 | `subtitles/<檔名>.srt` |
 
 一鍵完成聽寫和燒錄：
@@ -522,7 +532,9 @@ scripts/auto-subtitle.sh input/a.mp4          # 預設 small 模型
 scripts/auto-subtitle.sh input/a.mp4 medium   # 改用 medium 模型
 ```
 
-第一次使用某個模型時會從 Hugging Face 自動下載（small 約 500 MB）。Whisper 的中文輸出常是簡體，腳本會用 OpenCC 自動轉成台灣繁體用語。
+第一次使用某個模型時會從 Hugging Face 自動下載（small 約 500 MB）。Whisper 的中文輸出常是簡體，腳本會用 OpenCC 自動轉成台灣繁體用語，中文裡的半形標點也會改成全形；過長的字幕會平均切成兩三行，句尾標點不會單獨落到下一行。
+
+`auto` 會先試 faster-whisper，載入失敗（沒安裝，或被 Windows 封鎖）就改用 ffmpeg 內建的 whisper。ffmpeg 引擎的模型（`ggml-<名稱>.bin`）與靜音偵測模型會下載到 `models/`，`--model` 也可以直接給 `.bin` 檔路徑；另外支援 `large-v3-turbo`。
 
 ## SRT 字幕格式範例
 
