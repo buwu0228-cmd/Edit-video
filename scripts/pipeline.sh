@@ -41,6 +41,10 @@
 #   --fit pad|crop / --blur   比例不同時的處理方式（預設 pad 加黑邊）
 #   --no-deliver             只輸出 final.mp4，不做平台輸出
 #   -o 資料夾                輸出資料夾（預設 output/<檔名>/）
+# 標題與章節（本機 AI：Ollama，講稿不出這台電腦）
+#   --ai-meta                最後用講稿產生 YouTube 標題候選、說明與章節（metadata.json、youtube-description.txt）
+#                            沒有 Ollama 時，有簡報就依換頁產生章節；失敗不影響成品
+#   --ai-model 模型          Ollama 模型，例如 qwen2.5:7b（預設自動挑選已安裝的）
 #
 # 例：
 #   scripts/pipeline.sh input/talk.mp4
@@ -98,6 +102,7 @@ subs=1 model="small" language="zh" srt="" transcript=""
 name="" role="" name_at=2 sfx_slide="" sfx_intro="" sfx_vol=0.5
 title="" subtitle="" end_card=0 headline="" cta="" accent=""
 platforms="youtube" fit="pad" blur=0 deliver=1 outdir=""
+ai_meta=0 ai_model=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --denoise)
@@ -131,6 +136,8 @@ while [ $# -gt 0 ]; do
     --fit) fit="$2"; shift 2 ;;
     --blur) blur=1; shift ;;
     --no-deliver) deliver=0; shift ;;
+    --ai-meta) ai_meta=1; shift ;;
+    --ai-model) ai_model="$2"; shift 2 ;;
     -o) outdir="$2"; shift 2 ;;
     *) echo "不認得的選項：$1" >&2; usage ;;
   esac
@@ -305,6 +312,12 @@ esac
 rm -f "$work/02_sub.mp4" "$work/03_name.mp4" "$work/04_bookend.mp4"
 echo >&2
 final_dur="$(duration "$outdir/final.mp4")"
+# 時間軸資訊（章節時間要加上片頭長度）；只重做平台輸出時輸入就是成品，不覆寫
+if [ "$(abs "$in")" != "$(abs "$outdir/final.mp4")" ]; then
+  intro_dur=0
+  [ -n "$title" ] && [ -f "$work/intro.mp4" ] && intro_dur="$(duration "$work/intro.mp4")"
+  printf '{"intro": %s, "final": %s}\n' "${intro_dur:-0}" "${final_dur:-0}" > "$work/timeline.json"
+fi
 echo "成品：$outdir/final.mp4（$(awk -v d="$final_dur" 'BEGIN{printf "%d:%02d", d/60, d%60}')）" >&2
 
 # 8. 平台輸出
@@ -330,6 +343,15 @@ if [ "$deliver" -eq 1 ]; then
   if [ ${#plats[@]} -gt 0 ]; then
     "$DIR/ff.sh" deliver "$outdir/final.mp4" "${plats[@]}" "${fitopts[@]}" -d "$outdir" || status=$?
   fi
+fi
+
+# 標題與章節（本機 AI）：失敗只提醒，不影響成品
+if [ "$ai_meta" -eq 1 ]; then
+  step "標題與章節（本機 AI）"
+  mopts=(--language "$language"); [ -n "$ai_model" ] && mopts+=(--model "$ai_model")
+  [ -n "$title" ] && mopts+=(--hint "$title")
+  [ -n "$slides" ] && mopts+=(--slides "$slides")
+  "$PY" "$DIR/metadata.py" "$outdir" "${mopts[@]}" >&2 || echo "略過標題與章節：沒有產生（詳見上方訊息）" >&2
 fi
 
 step "完成（$(( $(date +%s) - start )) 秒）"

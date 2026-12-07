@@ -56,6 +56,24 @@ SECURITY_HEADERS = {
 }
 
 
+def port_exposed(port: int) -> tuple:
+    """這台電腦的區域網路位址連得到 port 嗎？連得到＝服務在監聽所有網路介面（其他電腦也可能連得到）。"""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.connect(("192.0.2.1", 9))    # UDP connect 不會送出封包，只用來找出對外的網路介面
+            ip = u.getsockname()[0]
+    except OSError:
+        return "", False
+    if ip.startswith("127.") or ip == "0.0.0.0":
+        return "", False
+    try:
+        socket.create_connection((ip, port), timeout=0.3).close()
+        return ip, True
+    except OSError:
+        return ip, False
+
+
 def os_firewall() -> dict:
     """作業系統防火牆的狀態（只讀取，不更改設定）。"""
     import platform

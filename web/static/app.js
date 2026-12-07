@@ -85,7 +85,7 @@ api("/api/info").then((d) => {
   const o = d.defaults || {};
   Object.assign(more, { denoise: o.denoise || more.denoise, threshold: String(parseFloat(o.threshold) || 4), margin: String(parseFloat(o.margin) || 0.2),
     model: o.model || more.model, language: o.language || more.language, pip_pos: o.pip_pos || more.pip_pos,
-    sfx_slide: o.sfx_slide || "", sfx_intro: o.sfx_intro || "", sfx_vol: o.sfx_vol || 0.5 });
+    sfx_slide: o.sfx_slide || "", sfx_intro: o.sfx_intro || "", sfx_vol: o.sfx_vol || 0.5, ai_meta: o.ai_meta !== false, ai_model: o.ai_model || "" });
   if (!location.hash || location.hash === "#/") homePage(); }).catch(() => {});
 function scanBadge(sc) {
   if (!sc) return "";
@@ -152,7 +152,7 @@ function homePage() {
 }
 
 const more = { sfx_slide: "", sfx_intro: "", sfx_vol: 0.5, denoise: "medium", threshold: "4", margin: "0.2", model: "small", language: "zh", pip_pos: "tr",
-  name: "", role: "", title: "", subtitle: "", end_card: true, headline: "", cta: "", platforms: ["youtube"], blur: true };
+  name: "", role: "", title: "", subtitle: "", end_card: true, headline: "", cta: "", platforms: ["youtube"], blur: true, ai_meta: true, ai_model: "" };
 function moreOptions() {
   const sel = (id, opts, v) => `<select id="${id}">${opts.map(([a, b]) => `<option value="${a}" ${a === v ? "selected" : ""}>${b}</option>`).join("")}</select>`;
   const show = (k) => home.on[k] ? "" : "hidden";
@@ -176,6 +176,8 @@ function moreOptions() {
       <label class="field">片尾提示<input id="o-cta" value="${esc(more.cta)}" placeholder="例如：記得訂閱"></label>
     </div>
     ${sfxOptions()}
+    <label class="row ${home.on.subs || (home.pdf && home.on.slides) ? "" : "hidden"}" style="font-size:14px"><input type="checkbox" id="o-ai-meta" ${more.ai_meta ? "checked" : ""}>
+      完成後產生 YouTube 標題與章節<span class="muted">（本機 AI，講稿不出這台電腦；模型在「設定」選）</span></label>
     <div class="${show("deliver")}" style="display:flex;flex-direction:column;gap:8px">
       <span class="field">輸出平台</span>
       <div class="chips">${Object.entries(PLATFORMS).map(([k, v]) => {
@@ -215,7 +217,8 @@ function saveMore() {
     language: v("o-language"), pip_pos: v("o-pip") || more.pip_pos, name: v("o-name"), role: v("o-role"), title: v("o-title"),
     subtitle: v("o-subtitle"), headline: v("o-headline"), cta: v("o-cta"),
     platforms: $$('input[name="plat"]:checked').map((c) => c.value), blur: $("#o-blur")?.checked ?? true,
-    sfx_slide: v("o-sfx-slide"), sfx_intro: v("o-sfx-intro"), sfx_vol: parseFloat(v("o-sfx-vol")) || 0.5 });
+    sfx_slide: v("o-sfx-slide"), sfx_intro: v("o-sfx-intro"), sfx_vol: parseFloat(v("o-sfx-vol")) || 0.5,
+    ai_meta: $("#o-ai-meta")?.checked ?? more.ai_meta });
 }
 
 function uploadOne(file) {
@@ -264,6 +267,7 @@ async function startJob() {
     sfx_slide: on.slides && home.pdf ? more.sfx_slide : "", sfx_intro: on.bookend ? more.sfx_intro : "", sfx_vol: more.sfx_vol,
     end_card: on.bookend, headline: more.headline.trim(), cta: more.cta.trim(),
     platforms: on.deliver ? more.platforms.filter((p) => home.video.duration <= LIMITS[p]) : [], blur: more.blur,
+    ai_meta: more.ai_meta, ai_model: more.ai_model,
   };
   if (on.name && !options.name) { home.moreOpen = true; homePage(); return toast("人名條要填姓名（在「更多選項」）"); }
   if (on.deliver && !options.platforms.length) { home.moreOpen = true; homePage(); return toast("請至少選一個輸出平台"); }
@@ -380,6 +384,7 @@ async function processPage(id, pick) {
             <div class="row" style="justify-content:space-between"><h2 style="margin:0;font-size:18px">成品</h2>
               <a class="btn primary" href="/api/jobs/${encodeURIComponent(job.id)}/files/final.mp4?download">下載 final.mp4</a></div>
             <video controls preload="metadata" src="/api/jobs/${encodeURIComponent(job.id)}/files/final.mp4"></video></section>` : ""}
+          ${job.status === "done" && final ? metaCard(job) : ""}
           <section class="card detail">
             <div class="row" style="justify-content:space-between"><h1>0${sel + 1}　${STEP_NAMES[sel]}</h1>
               <span class="badge ${st}">${STATE_TEXT[st]}</span></div>
@@ -412,25 +417,85 @@ async function processPage(id, pick) {
     $("#cancel")?.addEventListener("click", async () => { try { await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }); } catch (e) { toast(e.message); } });
     $("#rerun-all")?.addEventListener("click", () => rerun(job.id, 1));
     $("#rerun-step")?.addEventListener("click", () => rerun(job.id, sel + 1));
+    bindMeta(job, async () => { job = await api(`/api/jobs/${encodeURIComponent(id)}`); sig = sigOf(job); render(); poll(); });
   };
 
-  render();
-  const sigOf = (j) => JSON.stringify([j.status, j.steps, j.confirms, j.outputs, j.warnings, j.progress && Math.round(j.progress.frac * 100)]);
-  sig = sigOf(job);
-  while (alive && job.status === "running") {
+  const sigOf = (j) => JSON.stringify([j.status, j.steps, j.confirms, j.outputs, j.warnings, j.progress && Math.round(j.progress.frac * 100), j.meta && j.meta.status]);
+  const busy = (j) => j.status === "running" || (j.meta && j.meta.status === "running");
+  let polling = false;
+  const poll = async () => {
+  if (polling) return;
+  polling = true;
+  while (alive && busy(job)) {
     await new Promise((r) => setTimeout(r, 2000));
     if (!alive) return;
     try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch { continue; }
     const s = sigOf(job);
     if (s !== sig) {
       if (job.status === "running" && pick == null) sel = (job.current || 1) - 1;
+      const was = JSON.parse(sig);
       sig = s; render();
-      if (job.status === "done") toast("處理完成！");
+      if (job.status === "done" && was[0] === "running") toast("處理完成！");
+      else if (was[6] === "running" && job.meta) toast(job.meta.status === "done" ? "標題與章節已產生" : "標題與章節沒有產生，詳見卡片");
     } else {
       const log = $("#log");
       if (log) { const bottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 8; log.textContent = (job.log || []).join("\n"); if (bottom) log.scrollTop = log.scrollHeight; }
     }
   }
+  polling = false;
+  };
+  sig = sigOf(job);
+  render();
+  poll();
+}
+
+// ── 標題與章節（本機 AI）──
+const META_SOURCE = { ollama: "本機 AI", slides: "簡報換頁", none: "—" };
+function metaCard(job) {
+  const m = job.meta || {}, md = job.metadata;
+  const head = (badge) => `<div class="row" style="justify-content:space-between"><h2 style="margin:0;font-size:18px">YouTube 標題與章節</h2>${badge}</div>`;
+  if (m.status === "running") {
+    return `<section class="card" style="display:flex;flex-direction:column;gap:10px">${head('<span class="badge run">產生中</span>')}
+      <div class="bar"><div class="indeterminate"></div></div>
+      <p class="muted" style="margin:0">本機 AI 正在讀講稿（已經過 ${mins(Date.now() / 1000 - m.started)}）。沒有顯示卡的電腦，長片約需 3～10 分鐘；講稿不會離開這台電腦。</p></section>`;
+  }
+  const err = m.status === "failed" || m.status === "skipped" ? `<div class="err">${esc(m.error)}</div>` : "";
+  if (!md) {
+    return `<section class="card" style="display:flex;flex-direction:column;gap:10px">${head("")}${err}
+      <p class="muted" style="margin:0">用本機 AI（Ollama）讀講稿，產生標題候選、影片說明與 YouTube 章節。沒有 Ollama 時，有簡報就依換頁產生章節。</p>
+      <div class="row"><button class="btn primary" id="meta-run">產生標題與章節</button><a class="muted" href="#/settings">AI 設定</a></div></section>`;
+  }
+  const by = META_SOURCE[md.source] || md.source;
+  return `<section class="card meta" style="display:flex;flex-direction:column;gap:12px">
+    ${head(`<span class="badge ${md.source === "ollama" ? "done" : ""}">${esc(by)}${md.model ? "：" + esc(md.model) : ""}</span>`)}${err}
+    ${(md.warnings || []).length ? `<div class="warn">${md.warnings.map(esc).join("<br>")}</div>` : ""}
+    ${md.titles.length ? `<div><span class="field">標題候選（點一下複製）</span><ul class="titles">${md.titles.map((t, i) =>
+      `<li><button class="pick" data-copy-title="${i}"><span>${esc(t)}</span><span class="muted num">${[...t].length} 字</span></button></li>`).join("")}</ul></div>` : ""}
+    ${md.chapters.length ? `<div><span class="field">章節（${md.chapters.length} 個，時間已含片頭）</span><ol class="chapters">${md.chapters.map((c) =>
+      `<li><span class="num">${esc(c.label)}</span>${esc(c.title)}</li>`).join("")}</ol></div>` : ""}
+    <label class="field">影片說明（貼到 YouTube 的說明欄；章節要放在說明裡才會出現）
+      <textarea id="meta-text" rows="${Math.min(18, md.text.split("\n").length + 2)}">${esc(md.text)}</textarea></label>
+    <div class="row"><button class="btn primary" id="meta-copy">複製說明</button><button class="btn" id="meta-save">儲存修改</button>
+      <button class="btn" id="meta-run">重新產生</button>
+      <a class="muted" href="/api/jobs/${encodeURIComponent(job.id)}/files/youtube-description.txt?download">下載文字檔</a></div>
+    <p class="muted" style="margin:0">AI 寫的內容請看過再用；章節時間由程式依字幕計算，不會超出影片長度。${md.stats && md.stats.seconds ? `這次用了 ${mins(md.stats.seconds)}。` : ""}</p>
+  </section>`;
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast("已複製"); }
+  catch { toast("瀏覽器不允許自動複製，請手動選取複製"); }
+}
+function bindMeta(job, refresh) {
+  const id = encodeURIComponent(job.id);
+  $("#meta-run")?.addEventListener("click", async () => {
+    if (job.metadata && $("#meta-text") && $("#meta-text").value !== job.metadata.text && !confirm("重新產生會蓋掉你修改的說明，確定嗎？")) return;
+    try { await api(`/api/jobs/${id}/metadata`, { method: "POST", body: {} }); await refresh(); } catch (e) { toast(e.message, 4000); }
+  });
+  $("#meta-save")?.addEventListener("click", async () => {
+    try { await api(`/api/jobs/${id}/metadata`, { method: "PUT", body: { text: $("#meta-text").value } }); toast("已儲存"); await refresh(); } catch (e) { toast(e.message); }
+  });
+  $("#meta-copy")?.addEventListener("click", () => copyText($("#meta-text").value));
+  $$("[data-copy-title]").forEach((b) => b.addEventListener("click", () => copyText(job.metadata.titles[+b.dataset.copyTitle])));
 }
 async function rerun(id, from, options) {
   try {
@@ -827,6 +892,12 @@ async function securityPage() {
         ${dbs.connected ? `<dl class="dl2"><dt>位置</dt><dd>${esc(dbs.where)}（資料庫 ${esc(dbs.database)}）</dd><dt>網路監聽</dt><dd>${esc(dbs.listen)}</dd>
           <dt>版本</dt><dd>${esc(dbs.version)}</dd><dt>紀錄</dt><dd>${Object.entries(dbs.counts).map(([k, v]) => `${esc(k)} ${v}`).join("、")}</dd></dl>`
           : `<p class="muted">${esc(dbs.error)}</p><p class="muted">建立：<code>scripts/db.sh init</code>（只在這台電腦、不開網路連接埠）。沒有資料庫也能正常剪片。</p>`}</div>
+      <div class="card"><h2>本機 AI ${stateBadge(r.ai.local && !r.ai.exposed, !r.ai.running, r.ai.exposed ? "對外開放" : r.ai.running ? "只在本機" : "未啟動")}</h2>
+        <dl class="dl2"><dt>連線位址</dt><dd class="num">${esc(r.ai.host || "—")}</dd>
+          <dt>限制</dt><dd>只連本機的 Ollama，不經過 proxy；講稿不會傳到雲端</dd>
+          <dt>Ollama</dt><dd>${r.ai.running ? `執行中 ${esc(r.ai.version)}，模型 ${r.ai.models.length} 個` : esc(r.ai.error || "沒有執行")}</dd></dl>
+        ${r.ai.exposed ? `<p class="err">Ollama 正在接受其他電腦的連線（區域網路 ${esc(r.ai.lan_ip)}:11434 連得到），而且 Ollama 沒有密碼保護。
+          請拿掉 <code>OLLAMA_HOST=0.0.0.0</code> 設定後重新啟動 Ollama。</p>` : ""}</div>
       <div class="card"><h2>金鑰 ${stateBadge(sk.perms_ok, false, sk.perms_ok ? "只存本機" : "權限太寬")}</h2>
         <dl class="dl2"><dt>存放</dt><dd>${esc(sk.where)}</dd>
           ${sk.keys.map((k) => `<dt>${esc(k.label)}</dt><dd>${k.set ? esc(k.masked) : "未設定"}<div class="muted">只會送到 ${esc(k.hosts.join("、"))}</div></dd>`).join("")}</dl>
@@ -856,6 +927,7 @@ async function settingsPage() {
   let r;
   try { r = await api("/api/settings"); } catch (e) { app.innerHTML = `<section class="page"><div class="err">${esc(e.message)}</div></section>`; return; }
   if (sfxItems === null) await new Promise((ok) => loadSfx(ok));
+  const ai = await api("/api/ai").catch(() => ({ running: false, models: [], error: "無法取得狀態" }));
   const d = r.defaults;
   const sel = (id, opts, v) => `<select id="${id}">${opts.map(([a, b]) => `<option value="${a}" ${String(a) === String(v) ? "selected" : ""}>${b}</option>`).join("")}</select>`;
   app.innerHTML = `<section class="page"><h1>設定</h1>
@@ -872,6 +944,17 @@ async function settingsPage() {
         <label class="field">音效音量<input id="s-sfx-vol" class="num" value="${esc(d.sfx_vol)}"></label>
       </div>
       <div><button class="btn primary" id="s-save">儲存預設值</button></div></div>
+    <div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>本機 AI（標題與章節） ${stateBadge(ai.running && ai.model, ai.running, ai.running ? (ai.model ? "可以使用" : "沒有模型") : "未啟動")}</h2>
+      <p class="muted" style="margin:0">用 <a href="https://ollama.com" target="_blank" rel="noopener noreferrer">Ollama</a> 在這台電腦上執行 AI，講稿不會傳到雲端。只連 ${esc(ai.host || "127.0.0.1:11434")}，不接受其他電腦的 AI 服務。</p>
+      ${ai.error ? `<p class="warn" style="margin:0">${esc(ai.error)}</p>` : ""}
+      <div class="grid3">
+        <label class="field">使用的模型<select id="s-ai-model"><option value="">自動挑選${ai.model ? `（目前：${esc(ai.model)}）` : ""}</option>
+          ${(ai.models || []).map((m) => `<option value="${esc(m)}" ${m === d.ai_model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+          ${d.ai_model && !(ai.models || []).includes(d.ai_model) ? `<option value="${esc(d.ai_model)}" selected>${esc(d.ai_model)}（未安裝）</option>` : ""}</select></label>
+        <label class="row" style="font-size:14px;align-self:end;min-height:40px"><input type="checkbox" id="s-ai-meta" ${d.ai_meta !== false ? "checked" : ""}>新專案完成後自動產生</label>
+      </div>
+      <p class="muted" style="margin:0">第一次使用：安裝 Ollama 後執行 <code>ollama pull qwen2.5:7b</code>（約 4.7 GB，需 8 GB 以上記憶體）；記憶體 8 GB 以下用 <code>qwen2.5:3b</code>。
+        改完按上方「儲存預設值」。</p></div>
     <div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>API 金鑰</h2>
       <p class="muted" style="margin:0">金鑰只存在這台電腦的 <code>.secrets/</code>（不進版控、不上傳），每把金鑰只會送到它自己的服務；存好後畫面只顯示前 4 碼。</p>
       ${r.keys.map((k) => `<div class="row"><label class="field" style="flex:1">${esc(k.label)}${k.set ? `（目前：${esc(k.masked)}）` : ""}
@@ -886,12 +969,14 @@ async function settingsPage() {
   $("#s-save").addEventListener("click", async () => {
     const v = (id) => $("#" + id).value;
     const defaults = { denoise: v("s-denoise"), threshold: (parseFloat(v("s-threshold")) || 4) + "%", margin: (parseFloat(v("s-margin")) || 0.2) + "s",
-      model: v("s-model"), language: v("s-language"), pip_pos: v("s-pip"), sfx_slide: v("s-sfx-slide"), sfx_intro: v("s-sfx-intro"), sfx_vol: parseFloat(v("s-sfx-vol")) || 0.5 };
+      model: v("s-model"), language: v("s-language"), pip_pos: v("s-pip"), sfx_slide: v("s-sfx-slide"), sfx_intro: v("s-sfx-intro"), sfx_vol: parseFloat(v("s-sfx-vol")) || 0.5,
+      ai_model: v("s-ai-model"), ai_meta: $("#s-ai-meta").checked };
     try {
       const res = await api("/api/settings", { method: "PUT", body: { defaults } });
       info && (info.defaults = res.defaults);
       Object.assign(more, { denoise: defaults.denoise, threshold: String(parseFloat(defaults.threshold)), margin: String(parseFloat(defaults.margin)),
-        model: defaults.model, language: defaults.language, pip_pos: defaults.pip_pos, sfx_slide: defaults.sfx_slide, sfx_intro: defaults.sfx_intro, sfx_vol: defaults.sfx_vol });
+        model: defaults.model, language: defaults.language, pip_pos: defaults.pip_pos, sfx_slide: defaults.sfx_slide, sfx_intro: defaults.sfx_intro, sfx_vol: defaults.sfx_vol,
+        ai_model: defaults.ai_model, ai_meta: defaults.ai_meta });
       toast("已儲存");
     } catch (e) { toast(e.message); }
   });
@@ -920,7 +1005,11 @@ function helpPage() {
         <dt>專案</dt><dd>所有處理過的影片，可打開或刪除</dd>
         <dt>音效庫</dt><dd>換頁、片頭音效；只收經過驗證的音效</dd>
         <dt>安全中心</dt><dd>掃毒、防火牆、資料庫、金鑰狀態與安全事件</dd>
-        <dt>設定</dt><dd>新專案預設值、API 金鑰</dd></dl></div>
+        <dt>設定</dt><dd>新專案預設值、本機 AI 模型、API 金鑰</dd></dl></div>
+      <div class="card"><h2>標題與章節</h2><ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
+        <li>處理完成後，本機 AI（Ollama）會讀講稿產生標題候選、說明與 YouTube 章節，顯示在處理流程頁。</li>
+        <li>講稿不會上傳；章節時間由程式依字幕計算，符合 YouTube 規則。</li>
+        <li>第一次使用要安裝 Ollama 並執行 <code>ollama pull qwen2.5:7b</code>。沒有 Ollama 時，有簡報就依換頁產生章節。</li></ul></div>
       <div class="card"><h2>長影片的建議</h2><ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
         <li>處理時間約影片長度的 0.5～2 倍；處理中可以關掉瀏覽器。</li>
         <li>硬碟請預留原始檔約 5 倍空間。</li>

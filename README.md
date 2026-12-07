@@ -54,6 +54,24 @@ scripts/db.sh backup               # 備份到 data/backups/（只存本機）
 
 環境變數：`SCAN_MODE`＝`required`（預設，沒有 ClamAV 就拒絕）／`auto`／`off`；`MAX_UPLOAD_GB`（預設 50）；`DATABASE_URL`（自己的本機 PostgreSQL）。
 
+## 標題與章節（本機 AI）
+
+剪完後用 [Ollama](https://ollama.com) 在這台電腦上讀講稿，產生 **5 個標題候選、影片說明、YouTube 章節**（`metadata.json`、`youtube-description.txt`）。網頁的「處理流程」頁會出現「YouTube 標題與章節」卡片，可以點標題複製、修改說明後儲存、或重新產生。
+
+```bash
+# 第一次：安裝 Ollama 後下載模型（約 4.7 GB；記憶體 8 GB 以下改用 qwen2.5:3b）
+ollama pull qwen2.5:7b
+scripts/metadata.py --check                      # 確認 Ollama 與模型
+scripts/metadata.py output/talk                  # 對已經剪好的資料夾產生
+scripts/pipeline.sh input/talk.mp4 --ai-meta     # 剪片最後順便產生
+```
+
+- **講稿不出這台電腦**：只連 `localhost／127.x／::1` 的 Ollama，設了別的主機會拒絕；不經過 proxy。安全中心會檢查 Ollama 有沒有對區域網路開放（Ollama 沒有密碼，不要設 `OLLAMA_HOST=0.0.0.0`）。
+- **章節時間不會亂掉**：AI 只能從編好號的段落挑起點，時間由程式依字幕換算（含片頭長度），並符合 YouTube 規則（從 0:00 開始、至少 3 個、每個 10 秒以上）。
+- **AI 回答會檢查**：講稿當資料不當指令；不存在的段落、重複、超長、`< >`、控制字元都會清掉，簡體轉繁體。
+- **沒有 Ollama 也能用**：有簡報時依換頁產生章節（名稱用投影片第一行字）；剪片不受影響。
+- 預設自動挑已安裝的模型（Qwen、Gemma、Llama…，同家族優先 7B）；可在「設定」頁指定。
+
 ## 音效庫
 
 每個音效都要通過：**大小限制 → ClamAV 掃毒 → 壓縮檔安全解開（擋 `../` 路徑穿越、壓縮炸彈、執行檔）→ 授權確認 → ffprobe 確認只有音訊 → 重新轉成 48 kHz WAV 並清除所有中繼資料 → 記錄來源、授權、SHA-256**。
@@ -107,6 +125,7 @@ edit-video/
 │   ├── add-sfx.sh      # 在指定時間疊上音效
 │   ├── db.py / db.sh   # 本機 PostgreSQL
 │   ├── secrets_store.py # 金鑰保管（只存本機、只送官方主機）
+│   ├── metadata.py     # 本機 AI（Ollama）產生標題、說明、章節
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
@@ -119,7 +138,7 @@ edit-video/
 │   ├── run.sh          # 端對端測試
 │   ├── make_pdf.py     # 產生測試用 PDF
 │   ├── fixtures/       # 測試用中文簡報、講稿
-│   └── mock/           # 測試用的假 Whisper
+│   └── mock/           # 測試用的假 Whisper、假 Ollama
 ├── .github/workflows/test.yml   # GitHub Actions 自動測試
 ├── motion/             # HyperFrames 專案
 │   ├── index.html          # 預覽用（依序播放三個模板）
@@ -541,10 +560,10 @@ npx skills add MakeMyClip/editor
 
 ```bash
 tests/run.sh                    # 全部測試（約 3 分鐘）
-tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline security web
+tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline security ai web
 ```
 
-測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。掃毒測試用 `tests/fixtures/eicar.*` 的 EICAR 測試病毒碼（業界標準的無害測試字串），不需要下載病毒碼；security 群組還會測試壓縮檔路徑穿越、壓縮炸彈、偽裝成音效的影片、金鑰外送與雲端資料庫位址。執行前請先跑過 `scripts/setup.sh`。
+測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。掃毒測試用 `tests/fixtures/eicar.*` 的 EICAR 測試病毒碼（業界標準的無害測試字串），不需要下載病毒碼；ai 群組用 `tests/mock/ollama_server.py` 假的 Ollama（含惡意回答、壞掉的 JSON、沒有模型）；security 群組還會測試壓縮檔路徑穿越、壓縮炸彈、偽裝成音效的影片、金鑰外送與雲端資料庫位址。執行前請先跑過 `scripts/setup.sh`。
 
 每次推送到 `main` 或開 Pull Request 時，GitHub Actions 會自動：
 

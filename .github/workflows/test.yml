@@ -28,7 +28,7 @@ jobs:
         run: shellcheck -S warning scripts/*.sh tests/*.sh
 
       - name: Python 語法
-        run: python3 -m py_compile scripts/*.py web/*.py tests/mock/faster_whisper/__init__.py
+        run: python3 -m py_compile scripts/*.py web/*.py tests/mock/faster_whisper/__init__.py tests/mock/ollama_server.py
 
   test:
     name: 端對端測試（${{ matrix.os }}）
@@ -41,7 +41,7 @@ jobs:
           - os: ubuntu-latest
             groups: ""                                # 全部測試
           - os: macos-latest
-            groups: basic denoise slides subtitles silence ff security  # macOS 主要驗證 setup.sh、基本腳本與安全功能
+            groups: basic denoise slides subtitles silence ff security ai  # macOS 主要驗證 setup.sh、基本腳本與安全功能
     steps:
       - uses: actions/checkout@v5
 

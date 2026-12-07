@@ -31,6 +31,7 @@ import db  # noqa: E402
 import scan  # noqa: E402
 import secrets_store  # noqa: E402
 import sfx  # noqa: E402
+import metadata  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
@@ -53,6 +54,7 @@ DEFAULTS = {
     "sfx_slide": "", "sfx_intro": "", "sfx_vol": 0.5,   # 音效庫的 id
     "title": "", "subtitle": "", "end_card": False, "headline": "", "cta": "",
     "platforms": ["youtube"], "blur": True,
+    "ai_meta": True, "ai_model": "",   # 完成後用本機 AI（Ollama）產生標題與章節；模型空白＝自動挑選
 }
 WORK_FILES = {1: "00_denoise.mp4", 3: "00_slides.mp4", 4: "01_cut.mp4"}
 SETTINGS = ROOT / "data" / "settings.json"     # 「設定」頁存的預設值（只在本機）
@@ -408,6 +410,59 @@ class Job:
         self.proc = None
         self.save()
         (self.outdir / "log.txt").write_text("\n".join(self.log) + "\n", encoding="utf-8")
+        if self.d["status"] == "done" and self.d["options"].get("ai_meta"):
+            try:
+                self.start_meta()
+            except ValueError as e:   # 上一次還在產生、或沒有講稿：不影響剪片結果
+                self.log.append(f"略過標題與章節：{e}")
+
+    # 標題與章節（本機 AI）：跟剪片分開跑，失敗不影響成品，可以單獨重跑
+    def start_meta(self):
+        with Job.lock:
+            if (self.d.get("meta") or {}).get("status") == "running":
+                raise ValueError("標題與章節正在產生中")
+            if self.d["status"] == "running":
+                raise ValueError("影片還在處理中，完成後會自動產生")
+            if not any((self.outdir / f).exists() for f in ("subtitles.srt", "transcript.srt", "slide-times.txt")):
+                raise ValueError("沒有字幕、講稿或換頁時間，無法產生（要開啟字幕或搭配簡報）")
+            self.d["meta"] = {"status": "running", "started": time.time()}
+            self.save()
+        threading.Thread(target=self._run_meta, daemon=True).start()
+
+    def _run_meta(self):
+        o = self.d["options"]
+        cmd = [PY, str(ROOT / "scripts" / "metadata.py"), str(self.outdir), "--language", o.get("language") or "zh"]
+        if o.get("ai_model"):
+            cmd += ["--model", o["ai_model"]]
+        if o.get("title"):
+            cmd += ["--hint", o["title"]]
+        if self.d.get("pdf"):
+            cmd += ["--slides", str(ROOT / self.d["pdf"])]
+        timeout = float(os.environ.get("OLLAMA_TIMEOUT") or 1800) + 60
+        try:
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+            code, err = r.returncode, r.stderr
+        except (OSError, subprocess.TimeoutExpired) as e:
+            code, err = 1, f"錯誤：{e}"
+        meta = self.d.get("meta") or {}
+        meta["ended"] = time.time()
+        if code == 0:
+            meta.update(status="done", error="")
+        elif code == 2:
+            meta.update(status="skipped", error="沒有可用的 AI，也沒有簡報換頁可以當章節")
+        else:
+            lines = [l for l in err.splitlines() if l.strip()]
+            meta.update(status="failed", error=next((l for l in reversed(lines) if l.startswith("錯誤")), lines[-1] if lines else "產生失敗"))
+        self.d["meta"] = meta
+        self.save()
+
+    def metadata(self):
+        try:
+            m = json.loads((self.outdir / "metadata.json").read_text(encoding="utf-8"))
+            m["text"] = (self.outdir / "youtube-description.txt").read_text(encoding="utf-8")
+            return m
+        except (OSError, ValueError):
+            return None
 
     def cancel(self):
         if self.proc and self.proc.poll() is None:
@@ -437,6 +492,8 @@ class Job:
         v["enabled"] = self.enabled()
         v["outputs"] = self.outputs()
         v["confirms"] = self.confirms()
+        v["meta"] = self.d.get("meta")
+        v["metadata"] = self.metadata()
         if full:
             v["log"] = self.log[-200:] if self.log else self._saved_log()
         return v
@@ -489,6 +546,8 @@ def load_jobs():
             if d.get("status") == "running":  # 伺服器重新啟動前沒跑完
                 d["status"] = "failed"
                 d["error"] = "伺服器重新啟動，處理被中斷"
+            if (d.get("meta") or {}).get("status") == "running":
+                d["meta"].update(status="failed", error="伺服器重新啟動，產生被中斷")
             JOBS[d["id"]] = Job(d)
             db.record_job(d)
     db.sync_sfx(sfx.load())
@@ -555,8 +614,18 @@ def security_report(addr) -> dict:
         "database": dbs,
         "secrets": {"keys": secrets_store.listing(), "perms_ok": secrets_store.perms_ok(),
                     "where": ".secrets/（權限 700／600，不進版控）"},
+        "ai": ai_security(),
         "events": events, "files": files,
     }
+
+
+def ai_security() -> dict:
+    st = metadata.status()
+    out = {"host": st["host"], "running": st["running"], "version": st["version"], "models": st["models"],
+           "error": st["error"], "local": bool(st["host"]), "exposed": False, "lan_ip": ""}
+    if st["running"]:
+        out["lan_ip"], out["exposed"] = security.port_exposed(urlparse(st["host"]).port or 11434)
+    return out
 
 
 # ── HTTP ──
@@ -688,6 +757,8 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             f = sfx.path_of(m.group(1))
             return self.send_file(f) if f else self.error("找不到這個音效", 404)
+        if p == "/api/ai":
+            return self.send_json(metadata.status())
         if p == "/api/security":
             return self.send_json(security_report(self.server.server_address))
         if p == "/api/settings":
@@ -746,6 +817,15 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/sfx/upload":
                 return self.upload_sfx(q.get("name", [""])[0], q.get("license", [""])[0],
                                        q.get("category", [""])[0])
+            m = re.fullmatch(r"/api/jobs/([^/]+)/metadata", p)
+            if m:
+                j = self.job(m.group(1))
+                if not j:
+                    return
+                body = self.read_json()
+                text = metadata.clean_multiline(body.get("text", ""))
+                (j.outdir / "youtube-description.txt").write_text(text, encoding="utf-8")
+                return self.send_json(j.view())
             if p == "/api/settings":
                 body = self.read_json()
                 d = {k: v for k, v in (body.get("defaults") or {}).items() if k in DEFAULTS}
@@ -947,6 +1027,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not j:
                     return
                 return self.send_json(cut_preview(j, str(body.get("threshold", "4%")), str(body.get("margin", "0.2s"))))
+            m = re.fullmatch(r"/api/jobs/([^/]+)/metadata", p)
+            if m:
+                j = self.job(m.group(1))
+                if not j:
+                    return
+                if body.get("model") is not None:
+                    j.d["options"]["ai_model"] = str(body["model"])[:80]
+                j.start_meta()
+                return self.send_json(j.view())
             m = re.fullmatch(r"/api/jobs/([^/]+)/(rerun|cancel)", p)
             if m:
                 j = self.job(m.group(1))
