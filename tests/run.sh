@@ -492,7 +492,6 @@ t_ff_deliver() {
   expect_contains "$T/deliver/a_shorts_check.txt" "0 failed"
 }
 t_ff_deliver_copy() { # 已經是 1080p H.264：畫面直接複製（只編碼一次），只校正音量；--reencode 才重新編碼
-  local vmd5
   vmd5() { ffmpeg -v error -i "$1" -map 0:v -c copy -f md5 -; }
   ffmpeg -v error -y -f lavfi -i testsrc2=s=1920x1080:r=30:d=8 -f lavfi -i "sine=f=440:d=8,volume=0.05" \
     -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -shortest "$T/hd.mp4"
