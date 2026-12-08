@@ -8,9 +8,21 @@
                   模型第一次使用時自動下載到 models/
   auto（預設）    能載入 faster-whisper 就用它，否則改用 ffmpeg
 
+處理流程（每一步都可以單獨開關）：
+  聽寫（Whisper，可用詞彙表與投影片文字當提示）→ 繁體轉換 → 詞彙表取代 → AI 校正（選用）→ 斷行
+  校正的細節見 scripts/subtitle_fix.py。
+
+模型（--model，第一次使用時自動下載）：
+  tiny / base / small  快，但中文錯字多
+  medium               較準、較慢
+  large-v3-turbo       預設：準確度接近 large-v3，速度快很多
+  large-v3             最準、最慢（建議有 NVIDIA 顯示卡）
+  也可以給 Hugging Face 上的 CTranslate2 模型名稱或本機資料夾（只限 faster-whisper 引擎）
+
 例：
     python3 scripts/transcribe.py input/a.mp4
     python3 scripts/transcribe.py input/a.mp4 --model medium --out subtitles/a.srt
+    python3 scripts/transcribe.py input/a.mp4 --glossary 詞彙表.txt --slides 簡報.pdf --ai-fix
     python3 scripts/transcribe.py input/a.mp4 --language en --no-traditional
     python3 scripts/transcribe.py input/a.mp4 --backend ffmpeg
 """
@@ -30,7 +42,19 @@ MODELS_DIR = ROOT / "models"
 GGML_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin"
 VAD_NAME = "ggml-silero-v5.1.2.bin"
 VAD_URL = f"https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD_NAME}"
-GGML_MODELS = ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"]
+# 模型目錄：名稱 → (說明, 大約下載大小 MB)。網頁的選單也用這份
+MODELS = {
+    "tiny": ("最快，錯字很多，只適合測試", 75),
+    "base": ("很快，錯字多", 145),
+    "small": ("快，中文常有錯字", 480),
+    "medium": ("較準、較慢", 1500),
+    "large-v3-turbo": ("建議：接近 large-v3 的準確度，速度快很多", 1600),
+    "large-v3": ("最準、最慢，建議有顯示卡", 3100),
+}
+DEFAULT_MODEL = "large-v3-turbo"
+GGML_MODELS = list(MODELS)
+# 辨識精細度（beam search 寬度）：越大越不容易選錯字，但越慢
+BEAM = {"fast": 1, "normal": 5, "careful": 8}
 TIME_RE = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
 CJK = r"[㐀-鿿豈-﫿]"
 PUNCT = "，。、！？；：,.!?;:…」』）)"
@@ -77,12 +101,25 @@ def load_faster_whisper():
         return None, e
 
 
-def run_faster_whisper(WhisperModel, src: Path, args, lang, prompt):
-    compute_type = "int8" if args.device in ("cpu", "auto") else "float16"
-    print(f"載入模型 {args.model}（第一次會自動下載）…", file=sys.stderr)
+def compute_type_for(args) -> str:
+    """運算精度：auto 時顯示卡用 float16；CPU 用 int8（快、省記憶體，準確度略低），
+    想要 CPU 也最準可指定 --compute-type float32。"""
+    if args.compute_type != "auto":
+        return args.compute_type
+    return "float16" if args.device == "cuda" else "int8"
+
+
+def run_faster_whisper(WhisperModel, src: Path, args, lang, prompt, hotwords):
+    compute_type = compute_type_for(args)
+    print(f"載入模型 {args.model}（精度 {compute_type}，第一次會自動下載）…", file=sys.stderr)
     model = WhisperModel(args.model, device=args.device, compute_type=compute_type)
+    print(f"聽寫中（beam {args.beam_size}{'，提示詞：' + hotwords[:40] + '…' if hotwords else ''}）…", file=sys.stderr)
     segments, info = model.transcribe(
-        str(src), language=lang, vad_filter=not args.no_vad, initial_prompt=prompt)
+        str(src), language=lang, vad_filter=not args.no_vad, initial_prompt=prompt,
+        beam_size=args.beam_size, best_of=max(args.beam_size, 1),
+        hotwords=hotwords or None,                 # 每個 30 秒區段都帶著專有名詞提示（initial_prompt 只影響開頭）
+        vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 300} if not args.no_vad else None,
+    )
     if lang is None:
         print(f"偵測語言：{info.language}（{info.language_probability:.0%}）", file=sys.stderr)
     return ((s.start, s.end, s.text) for s in segments), getattr(info, "language", lang)
@@ -175,12 +212,30 @@ def run_ffmpeg_whisper(src: Path, args, lang):
     return segs, lang
 
 
+def write_srt(out: Path, cues, max_chars: int) -> int:
+    count = 0
+    with out.open("w", encoding="utf-8") as f:
+        for start, end, text in cues:
+            count += 1
+            lines = "\n".join(split_text(text, max_chars))
+            f.write(f"{count}\n{fmt_time(start)} --> {fmt_time(end)}\n{lines}\n\n")
+    return count
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Whisper 自動產生 SRT 字幕")
     p.add_argument("input", help="影片或音訊檔")
     p.add_argument("--out", help="輸出 SRT 路徑（預設 subtitles/<檔名>.srt）")
-    p.add_argument("--model", default="small",
-                   help="模型：tiny / base / small / medium / large-v3（預設 small）")
+    p.add_argument("--model", default=os.environ.get("WHISPER_MODEL", DEFAULT_MODEL),
+                   help=f"模型：{' / '.join(MODELS)}（預設 {DEFAULT_MODEL}）")
+    p.add_argument("--beam-size", type=int, default=5,
+                   help="辨識精細度：1 最快、5 標準（預設）、8 較不易選錯字但較慢")
+    p.add_argument("--compute-type", default="auto",
+                   help="運算精度：auto（預設）/ int8 / float16 / float32 / int8_float16")
+    p.add_argument("--glossary", help="詞彙表檔：專有名詞與「錯 => 對」取代規則（格式見 subtitle_fix.py）")
+    p.add_argument("--slides", help="簡報 PDF：從投影片文字找專有名詞當提示")
+    p.add_argument("--ai-fix", action="store_true", help="聽寫完用本機 AI（Ollama）校正錯字")
+    p.add_argument("--ai-model", default="", help="AI 校正用的 Ollama 模型（預設自動挑選）")
     p.add_argument("--language", default="zh", help="語言代碼，預設 zh；auto 為自動偵測")
     p.add_argument("--device", default="auto", help="cpu / cuda / auto")
     p.add_argument("--backend", choices=["auto", "faster-whisper", "ffmpeg"],
@@ -222,10 +277,31 @@ def main() -> int:
         print("ffmpeg 沒有 whisper 濾鏡（需要 8.0 以上、有啟用 whisper 的版本）", file=sys.stderr)
         return 1
 
+    if args.beam_size < 1:
+        print("--beam-size 至少是 1", file=sys.stderr)
+        return 1
+
+    # 詞彙：使用者的詞彙表優先，再加上投影片裡的專有名詞
+    import subtitle_fix
+    glossary = subtitle_fix.Glossary.load(args.glossary)
+    slide_text = subtitle_fix.pdf_text(args.slides) if args.slides else ""
+    if slide_text:
+        glossary.merge(subtitle_fix.Glossary(subtitle_fix.slide_terms(slide_text)))
+    hotwords = glossary.hotwords()
+    if glossary.terms or glossary.rules:
+        print(f"詞彙表：{len(glossary.terms)} 個專有名詞、{len(glossary.rules)} 條取代規則", file=sys.stderr)
+
+    # ① 聽寫
     if backend == "faster-whisper":
-        segments, detected = run_faster_whisper(
-            WhisperModel, src, args, lang, "以下是繁體中文的句子。" if want_trad else None)
+        prompt = None
+        if want_trad:
+            prompt = "以下是繁體中文的句子。"
+            if glossary.terms:
+                prompt = f"以下是繁體中文的句子，會提到{'、'.join(glossary.terms[:12])}。"
+        segments, detected = run_faster_whisper(WhisperModel, src, args, lang, prompt, hotwords)
     else:
+        if hotwords:
+            print("提示：ffmpeg 引擎不支援提示詞，詞彙表只用在聽寫後的取代與 AI 校正", file=sys.stderr)
         segments, detected = run_ffmpeg_whisper(src, args, lang)
 
     converter = None
@@ -236,20 +312,30 @@ def main() -> int:
         except ImportError:
             print("提示：未安裝 opencc，字幕可能是簡體中文。", file=sys.stderr)
 
-    count = 0
-    with out.open("w", encoding="utf-8") as f:
-        for start, end, text in segments:
-            text = text.strip()
-            if not text:
-                continue
-            if converter:
-                text = converter.convert(text)
-            if detected in (None, "zh"):
-                text = fullwidth_punct(text)
-            count += 1
-            lines = "\n".join(split_text(text, args.max_chars))
-            f.write(f"{count}\n{fmt_time(start)} --> {fmt_time(end)}\n{lines}\n\n")
-            print(f"[{fmt_time(start)}] {text}", file=sys.stderr)
+    # ② 繁體轉換 ③ 詞彙表取代
+    cues = []
+    for start, end, text in segments:
+        text = text.strip()
+        if not text:
+            continue
+        if converter:
+            text = converter.convert(text)
+        text = glossary.apply(text)
+        cues.append([start, end, text])
+        print(f"[{fmt_time(start)}] {text}", file=sys.stderr)
+
+    # ④ AI 校正（再做一次取代：AI 偶爾會把專有名詞改回去）
+    if args.ai_fix and cues:
+        fixed, _ = subtitle_fix.ai_correct([c[2] for c in cues], glossary, slide_text, args.ai_model,
+                                           detected or "zh", log=lambda m: print(m, file=sys.stderr))
+        for c, t in zip(cues, fixed):
+            c[2] = glossary.apply(t)
+
+    # ⑤ 標點、斷行
+    if detected in (None, "zh"):
+        for c in cues:
+            c[2] = fullwidth_punct(c[2])
+    count = write_srt(out, cues, args.max_chars)
 
     print(f"已輸出：{out}（共 {count} 段）")
     return 0

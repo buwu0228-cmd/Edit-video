@@ -6,8 +6,12 @@
 # 降噪（ffmpeg-skill）
 #   --denoise [強度]         去除聲音雜音，強度 light / medium（預設）/ strong
 # 聽寫（Whisper，只聽一次，字幕和自動換頁共用）
-#   --model 模型             tiny / base / small（預設）/ medium / large-v3
+#   --model 模型             tiny / base / small / medium / large-v3-turbo（預設）/ large-v3
+#   --beam-size 數字         辨識精細度：1 最快、5 標準（預設）、8 較不易選錯字但較慢
 #   --language 代碼          語音語言，預設 zh
+#   --glossary 詞彙表.txt    專有名詞與「錯 => 對」取代規則（格式見 scripts/subtitle_fix.py）；
+#                            有 --slides 時也會自動從投影片找專有名詞
+#   --ai-fix                 聽寫完用本機 AI（Ollama）校正錯字（模型同 --ai-model）
 #   --transcript 檔案        不聽寫，沿用這個講稿（原始影片時間的 SRT，例如上次的 transcript.srt）
 # 簡報子母畫面（有給 --slides 才做）
 #   --slides 簡報.pdf        要搭配的簡報
@@ -100,7 +104,7 @@ in="$1"; shift
 denoise=""
 slides="" slide_times="" pip_pos="" pip_size="" speaker_track=""
 cut=1 threshold="4%" margin="0.2s" cut_map=""
-subs=1 model="small" language="zh" srt="" transcript=""
+subs=1 model="large-v3-turbo" beam="5" language="zh" srt="" transcript="" glossary="" ai_fix=0
 name="" role="" name_at=2 sfx_slide="" sfx_intro="" sfx_vol=0.5
 title="" subtitle="" end_card=0 headline="" cta="" accent=""
 platforms="youtube" fit="pad" blur=0 deliver=1 outdir=""
@@ -120,6 +124,9 @@ while [ $# -gt 0 ]; do
     --cut-map) cut_map="$2"; shift 2 ;;
     --no-subs) subs=0; shift ;;
     --model) model="$2"; shift 2 ;;
+    --beam-size) beam="$2"; shift 2 ;;
+    --glossary) glossary="$2"; shift 2 ;;
+    --ai-fix) ai_fix=1; shift ;;
     --language) language="$2"; shift 2 ;;
     --srt) srt="$2"; shift 2 ;;
     --transcript) transcript="$2"; shift 2 ;;
@@ -148,6 +155,8 @@ done
 [ -z "$srt" ] || [ -f "$srt" ] || die "找不到字幕檔：$srt"
 [ -z "$transcript" ] || [ -f "$transcript" ] || die "找不到講稿：$transcript"
 [ -z "$cut_map" ] || [ -f "$cut_map" ] || die "找不到剪輯時間軸：$cut_map"
+[ -z "$glossary" ] || [ -f "$glossary" ] || die "找不到詞彙表：$glossary"
+[[ "$beam" =~ ^[1-9][0-9]?$ ]] || die "--beam-size 要是 1～99 的整數"
 [ -z "$sfx_slide" ] || [ -f "$sfx_slide" ] || die "找不到音效：$sfx_slide"
 [ -z "$sfx_intro" ] || [ -f "$sfx_intro" ] || die "找不到音效：$sfx_intro"
 [[ "$sfx_vol" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--sfx-vol 要是數字，例如 0.5"
@@ -215,7 +224,11 @@ if [ "$need_transcript" -eq 1 ]; then
     echo "沿用講稿：$outdir/transcript.srt" >&2
   else
     step "2. 聽寫（Whisper）"
-    "$PY" "$DIR/transcribe.py" "$cur" --model "$model" --language "$language" --out "$outdir/transcript.srt"
+    topts=(--model "$model" --beam-size "$beam" --language "$language")
+    [ -n "$glossary" ] && topts+=(--glossary "$glossary")
+    [ -n "$slides" ] && topts+=(--slides "$slides")
+    if [ "$ai_fix" -eq 1 ]; then topts+=(--ai-fix); [ -n "$ai_model" ] && topts+=(--ai-model "$ai_model"); fi
+    "$PY" "$DIR/transcribe.py" "$cur" "${topts[@]}" --out "$outdir/transcript.srt"
   fi
 fi
 

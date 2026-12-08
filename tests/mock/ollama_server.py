@@ -15,7 +15,26 @@ PORT, LOG = int(sys.argv[1]), sys.argv[2]
 MODE = sys.argv[3] if len(sys.argv) > 3 else "good"
 
 
+def fix_answer(user: str) -> str:
+    """字幕校正：good 把「剪集」改成「剪輯」；含「改寫測試」的句子整句改寫（應該被拒絕）。
+    evil 亂編號、夾帶 <script>、把句子刪光。"""
+    rows = [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^#(\d+) (.*)$", user, re.M)]
+    if MODE == "broken":
+        return "好的，校對如下：{lines: ["
+    out = []
+    for i, t in rows:
+        if MODE == "evil":
+            out += [{"i": i + 1000, "text": "不存在的句子"}, {"i": i, "text": "<script>alert(1)</script>" + t}, {"i": i, "text": ""}]
+            continue
+        if "改寫測試" in t:
+            t = "這一句被 AI 完全改寫成另外一段意思不同而且長很多的內容了，應該不能採用才對"
+        out.append({"i": i, "text": t.replace("剪集", "剪輯")})
+    return json.dumps({"lines": out}, ensure_ascii=False)
+
+
 def answer(user: str) -> str:
+    if "<字幕>" in user:
+        return fix_answer(user)
     blocks = [(int(m.group(1)), m.group(2) is not None) for m in re.finditer(r"^#(\d+) \[[\d:]+\](（換頁）)?", user, re.M)]
     if MODE == "broken":
         return "好的，以下是標題：{titles: 沒有引號"

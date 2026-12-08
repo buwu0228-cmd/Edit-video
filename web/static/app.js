@@ -85,6 +85,7 @@ api("/api/info").then((d) => {
   const o = d.defaults || {};
   Object.assign(more, { denoise: o.denoise || more.denoise, threshold: String(parseFloat(o.threshold) || 4), margin: String(parseFloat(o.margin) || 0.2),
     model: o.model || more.model, language: o.language || more.language, pip_pos: o.pip_pos || more.pip_pos,
+    beam: o.beam || more.beam, glossary: o.glossary || "", ai_fix: o.ai_fix !== false,
     sfx_slide: o.sfx_slide || "", sfx_intro: o.sfx_intro || "", sfx_vol: o.sfx_vol || 0.5, ai_meta: o.ai_meta !== false, ai_model: o.ai_model || "" });
   if (!location.hash || location.hash === "#/") homePage(); }).catch(() => {});
 function scanBadge(sc) {
@@ -151,8 +152,29 @@ function homePage() {
   $("#start").addEventListener("click", startJob);
 }
 
-const more = { sfx_slide: "", sfx_intro: "", sfx_vol: 0.5, denoise: "medium", threshold: "4", margin: "0.2", model: "small", language: "zh", pip_pos: "tr",
+// 語音辨識：模型與精細度（與 scripts/transcribe.py 的 MODELS、BEAM 一致）
+const ASR_MODELS = [["tiny", "tiny（最快，錯字很多）"], ["base", "base（很快，錯字多）"], ["small", "small（快，中文常有錯字）"],
+  ["medium", "medium（較準、較慢）"], ["large-v3-turbo", "large-v3-turbo（建議：準又不會太慢）"], ["large-v3", "large-v3（最準、最慢，建議有顯示卡）"]];
+const ASR_BEAMS = [[1, "快速"], [5, "標準（建議）"], [8, "仔細（較慢，少選錯字）"]];
+const GLOSSARY_TIP = "一行一個專有名詞；常聽錯的寫「錯 => 對」，例如：海波費姆 => HyperFrames";
+const more = { sfx_slide: "", sfx_intro: "", sfx_vol: 0.5, denoise: "medium", threshold: "4", margin: "0.2", model: "large-v3-turbo", language: "zh", pip_pos: "tr",
+  beam: 5, glossary: "", ai_fix: true,
   name: "", role: "", title: "", subtitle: "", end_card: true, headline: "", cta: "", platforms: ["youtube"], blur: true, ai_meta: true, ai_model: "" };
+function asrFields(prefix, o) {
+  const sel = (id, opts, v) => `<select id="${id}">${opts.map(([a, b]) => `<option value="${a}" ${String(a) === String(v) ? "selected" : ""}>${b}</option>`).join("")}</select>`;
+  return `<div class="grid3">
+      <label class="field">辨識模型${sel(prefix + "-model", ASR_MODELS, o.model)}</label>
+      <label class="field">辨識精細度${sel(prefix + "-beam", ASR_BEAMS, o.beam || 5)}</label>
+      <label class="row" style="font-size:14px;align-self:end;min-height:44px"><input type="checkbox" id="${prefix}-ai-fix" ${o.ai_fix !== false ? "checked" : ""}>
+        聽寫完用本機 AI 校正錯字</label>
+    </div>
+    <label class="field">詞彙表<span class="muted" style="font-weight:400">（${GLOSSARY_TIP}；有簡報時也會自動找投影片上的名詞）</span>
+      <textarea id="${prefix}-glossary" rows="4" placeholder="林小美&#10;HyperFrames&#10;海波費姆 => HyperFrames">${esc(o.glossary || "")}</textarea></label>`;
+}
+function asrValues(prefix) {
+  return { model: $(`#${prefix}-model`).value, beam: parseInt($(`#${prefix}-beam`).value, 10) || 5,
+    glossary: $(`#${prefix}-glossary`).value, ai_fix: $(`#${prefix}-ai-fix`).checked };
+}
 function moreOptions() {
   const sel = (id, opts, v) => `<select id="${id}">${opts.map(([a, b]) => `<option value="${a}" ${a === v ? "selected" : ""}>${b}</option>`).join("")}</select>`;
   const show = (k) => home.on[k] ? "" : "hidden";
@@ -161,10 +183,10 @@ function moreOptions() {
       <label class="field ${show("denoise")}">降噪強度${sel("o-denoise", [["light", "輕度"], ["medium", "中度（建議）"], ["strong", "強"]], more.denoise)}</label>
       <label class="field ${show("cut")}">靜音門檻（%）<input id="o-threshold" class="num" value="${esc(more.threshold)}" inputmode="decimal"></label>
       <label class="field ${show("cut")}">說話前後保留（秒）<input id="o-margin" class="num" value="${esc(more.margin)}" inputmode="decimal"></label>
-      <label class="field ${show("subs")}">辨識模型${sel("o-model", [["tiny", "tiny（最快）"], ["base", "base"], ["small", "small（建議）"], ["medium", "medium（較準）"], ["large-v3", "large-v3（最準、最慢）"]], more.model)}</label>
       <label class="field ${show("subs")}">語言${sel("o-language", [["zh", "中文（台灣繁體）"], ["en", "English"], ["ja", "日本語"]], more.language)}</label>
       <label class="field ${home.pdf && home.on.slides ? "" : "hidden"}">講者位置${sel("o-pip", [["tr", "右上"], ["tl", "左上"], ["br", "右下"], ["bl", "左下"]], more.pip_pos)}</label>
     </div>
+    <div class="${home.on.subs || (home.pdf && home.on.slides) ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px">${asrFields("o", more)}</div>
     <div class="grid2 ${show("name")}">
       <label class="field">姓名<input id="o-name" value="${esc(more.name)}" placeholder="例如：林小美"></label>
       <label class="field">職稱<input id="o-role" value="${esc(more.role)}" placeholder="例如：主持人"></label>
@@ -213,7 +235,8 @@ function saveMore() {
   const v = (id) => $("#" + id)?.value ?? "";
   if (!$("#more")) return;
   home.moreOpen = $("#more").open;
-  Object.assign(more, { denoise: v("o-denoise"), threshold: v("o-threshold"), margin: v("o-margin"), model: v("o-model"),
+  Object.assign(more, asrValues("o"));
+  Object.assign(more, { denoise: v("o-denoise"), threshold: v("o-threshold"), margin: v("o-margin"),
     language: v("o-language"), pip_pos: v("o-pip") || more.pip_pos, name: v("o-name"), role: v("o-role"), title: v("o-title"),
     subtitle: v("o-subtitle"), headline: v("o-headline"), cta: v("o-cta"),
     platforms: $$('input[name="plat"]:checked').map((c) => c.value), blur: $("#o-blur")?.checked ?? true,
@@ -261,7 +284,7 @@ async function startJob() {
   const options = {
     denoise: on.denoise ? more.denoise : null, slides: on.slides && !!home.pdf, pip_pos: more.pip_pos,
     cut: on.cut, threshold: num(more.threshold, 4) + "%", margin: num(more.margin, 0.2) + "s",
-    subs: on.subs, model: more.model, language: more.language,
+    subs: on.subs, model: more.model, language: more.language, beam: more.beam, glossary: more.glossary, ai_fix: more.ai_fix,
     name: on.name ? more.name.trim() : "", role: more.role.trim(),
     title: on.bookend ? more.title.trim() : "", subtitle: more.subtitle.trim(),
     sfx_slide: on.slides && home.pdf ? more.sfx_slide : "", sfx_intro: on.bookend ? more.sfx_intro : "", sfx_vol: more.sfx_vol,
@@ -309,7 +332,7 @@ function stepNote(job, i) {
   if (i === 2 && job.confirms.length) return `${job.confirms.length} 處待確認`;
   return [
     { light: "輕度", medium: "中度", strong: "強" }[o.denoise],
-    `${o.model} · ${o.language}`,
+    `${o.model} · ${o.language}${o.ai_fix ? " · AI 校正" : ""}`,
     `${job.pages} 頁 · 自動換頁`,
     `門檻 ${o.threshold}`,
     "燒進影片",
@@ -323,7 +346,8 @@ function stepFields(job, i) {
   const o = job.options;
   return [
     [["強度", { light: "輕度", medium: "中度", strong: "強" }[o.denoise]], ["方式", "FFmpeg 頻譜降噪"], ["影像", "不重新編碼"]],
-    [["模型", o.model], ["語言", o.language], ["講稿", "原始影片時間，只聽一次"]],
+    [["模型", o.model], ["精細度", (ASR_BEAMS.find(([b]) => b === (o.beam || 5)) || [0, `beam ${o.beam}`])[1]],
+     ["校正", [o.glossary && o.glossary.trim() ? `詞彙表 ${o.glossary.trim().split("\n").length} 行` : "", o.ai_fix ? "本機 AI" : ""].filter(Boolean).join("＋") || "只轉繁體"]],
     [["簡報", `${job.pages} 頁`], ["換頁時間", job.confirms.length ? `自動判斷，${job.confirms.length} 處待確認` : "自動判斷／已修改"], ["講者位置", { tr: "右上", tl: "左上", br: "右下", bl: "左下" }[o.pip_pos]]],
     [["靜音門檻", o.threshold], ["前後保留", o.margin], ["工具", "Auto-Editor"]],
     [["來源", "講稿換算成剪輯後時間"], ["每行", "最多 18 字"], ["校對", "在進階編輯逐句修改"]],
@@ -335,7 +359,7 @@ function stepFields(job, i) {
 const EDIT_TAB = { 1: "subs", 2: "slides", 3: "cut", 4: "subs" };
 const STEP_TIP = [
   "雜音還很明顯可以改成「強」，聲音可能會有點悶。",
-  "講稿用原始影片的時間，字幕和自動換頁共用；校對一次，之後改剪輯也不會失效。",
+  "錯字多：換成 large-v3-turbo 或 large-v3、在詞彙表加上人名與專有名詞、開啟 AI 校正，再按「用新設定重新聽寫」。講稿用原始影片的時間，字幕和自動換頁共用。",
   "換頁信心低的地方請到進階編輯確認；改完從這一步重跑，不用重新聽寫。",
   "可以先在進階編輯預覽會剪掉哪些地方，確定了再重新處理。",
   "改字幕只會重新燒錄字幕和之後的步驟。",
@@ -392,6 +416,9 @@ async function processPage(id, pick) {
               <div class="muted">${job.progress ? `${Math.round(job.progress.frac * 100)}%` + (job.progress.eta ? `，約剩 ${mins(job.progress.eta)}` : "") : "處理中…"}　已經過 ${mins(Date.now() / 1000 - job.started)}</div>` : ""}
             ${job.enabled[sel] ? `<div class="grid3">${stepFields(job, sel).map(([k, v]) => `<div class="kv"><span class="k">${k}</span><span class="v">${esc(v)}</span></div>`).join("")}</div>` : `<p class="muted" style="margin:0">這一步沒有執行。要加上的話回首頁重新開始，或用「全部重新處理」。</p>`}
             <p class="muted" style="margin:0;line-height:1.6">${STEP_TIP[sel]}</p>
+            ${sel === 1 && job.enabled[1] && !running ? `<details class="asr"><summary style="cursor:pointer;font-weight:500;min-height:32px">調整辨識設定</summary>
+              <div style="display:flex;flex-direction:column;gap:10px;margin-top:8px">${asrFields("j", job.options)}
+              <div><button class="btn primary" id="asr-rerun">用新設定重新聽寫</button></div></div></details>` : ""}
             <div class="row">
               ${EDIT_TAB[sel] && job.enabled[sel] ? `<a class="btn primary" href="#/job/${encodeURIComponent(job.id)}/edit?tab=${EDIT_TAB[sel]}">在進階編輯中調整</a>` : ""}
               ${job.enabled[sel] && !running ? `<button class="btn" id="rerun-step">從這步重新處理</button>` : ""}
@@ -417,6 +444,10 @@ async function processPage(id, pick) {
     $("#cancel")?.addEventListener("click", async () => { try { await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }); } catch (e) { toast(e.message); } });
     $("#rerun-all")?.addEventListener("click", () => rerun(job.id, 1));
     $("#rerun-step")?.addEventListener("click", () => rerun(job.id, sel + 1));
+    $("#asr-rerun")?.addEventListener("click", () => {
+      if (!confirm("重新聽寫會取代目前的講稿（包括手動校對過的字幕），確定嗎？")) return;
+      rerun(job.id, 2, asrValues("j"), true);
+    });
     bindMeta(job, async () => { job = await api(`/api/jobs/${encodeURIComponent(id)}`); sig = sigOf(job); render(); poll(); });
   };
 
@@ -497,9 +528,9 @@ function bindMeta(job, refresh) {
   $("#meta-copy")?.addEventListener("click", () => copyText($("#meta-text").value));
   $$("[data-copy-title]").forEach((b) => b.addEventListener("click", () => copyText(job.metadata.titles[+b.dataset.copyTitle])));
 }
-async function rerun(id, from, options) {
+async function rerun(id, from, options, retranscribe) {
   try {
-    await api(`/api/jobs/${encodeURIComponent(id)}/rerun`, { method: "POST", body: { from, options } });
+    await api(`/api/jobs/${encodeURIComponent(id)}/rerun`, { method: "POST", body: { from, options, retranscribe: !!retranscribe } });
     if (location.hash === `#/job/${id}`) route(); else location.hash = `#/job/${id}`;
     toast(from > 1 ? `從第 ${from} 步重新處理，前面的步驟沿用` : "全部重新處理");
   } catch (e) { toast(e.message, 4000); }
@@ -1027,15 +1058,17 @@ async function settingsPage() {
         <label class="field">降噪強度${sel("s-denoise", [["light", "輕度"], ["medium", "中度"], ["strong", "強"]], d.denoise || "medium")}</label>
         <label class="field">靜音門檻（%）<input id="s-threshold" class="num" value="${esc(String(d.threshold).replace("%", ""))}"></label>
         <label class="field">說話前後保留（秒）<input id="s-margin" class="num" value="${esc(String(d.margin).replace("s", ""))}"></label>
-        <label class="field">辨識模型${sel("s-model", [["tiny", "tiny"], ["base", "base"], ["small", "small"], ["medium", "medium"], ["large-v3", "large-v3"]], d.model)}</label>
         <label class="field">語言${sel("s-language", [["zh", "中文（台灣繁體）"], ["en", "English"], ["ja", "日本語"]], d.language)}</label>
         <label class="field">講者位置${sel("s-pip", [["tr", "右上"], ["tl", "左上"], ["br", "右下"], ["bl", "左下"]], d.pip_pos)}</label>
         <label class="field">換頁音效${sfxSelect("s-sfx-slide", d.sfx_slide)}</label>
         <label class="field">片頭音效${sfxSelect("s-sfx-intro", d.sfx_intro)}</label>
         <label class="field">音效音量<input id="s-sfx-vol" class="num" value="${esc(d.sfx_vol)}"></label>
       </div>
+      <h2 style="margin:6px 0 0;font-size:16px">語音辨識（字幕）</h2>
+      ${asrFields("s", d)}
+      <p class="muted" style="margin:0">詞彙表會套用到每個新專案，適合放常出現的人名、品牌、課程名稱。AI 校正使用下方「本機 AI」的模型；沒有 Ollama 會自動略過。</p>
       <div><button class="btn primary" id="s-save">儲存預設值</button></div></div>
-    <div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>本機 AI（標題與章節） ${stateBadge(ai.running && ai.model, ai.running, ai.running ? (ai.model ? "可以使用" : "沒有模型") : "未啟動")}</h2>
+    <div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>本機 AI（字幕校正、標題與章節） ${stateBadge(ai.running && ai.model, ai.running, ai.running ? (ai.model ? "可以使用" : "沒有模型") : "未啟動")}</h2>
       <p class="muted" style="margin:0">用 <a href="https://ollama.com" target="_blank" rel="noopener noreferrer">Ollama</a> 在這台電腦上執行 AI，講稿不會傳到雲端。只連 ${esc(ai.host || "127.0.0.1:11434")}，不接受其他電腦的 AI 服務。</p>
       ${ai.error ? `<p class="warn" style="margin:0">${esc(ai.error)}</p>` : ""}
       <div class="grid3">
@@ -1060,13 +1093,13 @@ async function settingsPage() {
   $("#s-save").addEventListener("click", async () => {
     const v = (id) => $("#" + id).value;
     const defaults = { denoise: v("s-denoise"), threshold: (parseFloat(v("s-threshold")) || 4) + "%", margin: (parseFloat(v("s-margin")) || 0.2) + "s",
-      model: v("s-model"), language: v("s-language"), pip_pos: v("s-pip"), sfx_slide: v("s-sfx-slide"), sfx_intro: v("s-sfx-intro"), sfx_vol: parseFloat(v("s-sfx-vol")) || 0.5,
+      ...asrValues("s"), language: v("s-language"), pip_pos: v("s-pip"), sfx_slide: v("s-sfx-slide"), sfx_intro: v("s-sfx-intro"), sfx_vol: parseFloat(v("s-sfx-vol")) || 0.5,
       ai_model: v("s-ai-model"), ai_meta: $("#s-ai-meta").checked };
     try {
       const res = await api("/api/settings", { method: "PUT", body: { defaults } });
       info && (info.defaults = res.defaults);
       Object.assign(more, { denoise: defaults.denoise, threshold: String(parseFloat(defaults.threshold)), margin: String(parseFloat(defaults.margin)),
-        model: defaults.model, language: defaults.language, pip_pos: defaults.pip_pos, sfx_slide: defaults.sfx_slide, sfx_intro: defaults.sfx_intro, sfx_vol: defaults.sfx_vol,
+        model: defaults.model, beam: defaults.beam, glossary: defaults.glossary, ai_fix: defaults.ai_fix, language: defaults.language, pip_pos: defaults.pip_pos, sfx_slide: defaults.sfx_slide, sfx_intro: defaults.sfx_intro, sfx_vol: defaults.sfx_vol,
         ai_model: defaults.ai_model, ai_meta: defaults.ai_meta });
       toast("已儲存");
     } catch (e) { toast(e.message); }

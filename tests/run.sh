@@ -318,6 +318,20 @@ d=json.load(sys.stdin); d["cues"][0]["text"]="網頁校對"; print(json.dumps(d)
   expect_eq "$st" "done" "改換頁後重跑"
   expect_contains "output/web/$id/slide-times.txt" "0:05.0   3"
   expect_contains <(curl -s "${H[@]}" -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":1,"page":"9"}]}') "第 9 頁不存在"
+  # 辨識設定：擋掉不認識的模型；用新設定重新聽寫（不沿用校對過的講稿），詞彙表與 AI 校正有傳給聽寫
+  expect_contains <(curl -s "${H[@]}" -X POST "$B/api/jobs/$id/rerun" -d '{"from":2,"options":{"model":"../../evil"}}') "辨識模型只能是"
+  expect_contains <(curl -s "${H[@]}" -X PUT "$B/api/settings" -d '{"defaults":{"beam":99}}') "辨識精細度要在"
+  curl -s "${H[@]}" -X POST "$B/api/jobs/$id/rerun" \
+    -d '{"from":2,"retranscribe":true,"options":{"model":"tiny","beam":8,"ai_fix":true,"glossary":"林小美\n剪集 => 剪輯"}}' >/dev/null
+  wait_job
+  expect_eq "$st" "done" "用新設定重新聽寫"
+  ! grep -q "網頁校對" "output/web/$id/transcript.srt" || fail_with "重新聽寫卻沿用了舊講稿"
+  expect_contains "output/web/$id/glossary.txt" "剪集 => 剪輯"
+  curl -s "$B/api/jobs/$id" > "$T/job2.json"
+  expect_contains "$T/job2.json" "個專有名詞、1 條取代規則"
+  expect_contains "$T/job2.json" "提示詞：林小美 剪輯 Whisper"     # 使用者詞彙優先，再加上投影片名詞
+  expect_contains "$T/job2.json" "AI 校正完成"
+  ! grep -q '"glossary.txt"' <(jq_ '[o["name"] for o in d["outputs"]]' < "$T/job2.json") || fail_with "詞彙表出現在輸出清單"
   # 金鑰：存在本機、畫面只看到遮罩
   curl -s "${H[@]}" -X PUT "$B/api/keys/freesound" -d '{"value":"testkey123SECRET"}' >/dev/null
   ! curl -s "$B/api/settings" | grep -q "SECRET" || fail_with "金鑰外洩到 API 回應"
@@ -477,6 +491,45 @@ t_transcribe() {
   expect_eq "$(grep -c -- '-->' "$T/t.srt")" 2 "空白段落應被略過"
   python3 -c 'import sys;sys.exit(any(len(l.rstrip("\n"))>18 and "-->" not in l for l in open(sys.argv[1],encoding="utf-8")))' "$T/t.srt" \
     || fail_with "有超過 18 字的行"
+}
+asr_segments() { # 測試用的聽寫結果：同音錯字、專有名詞聽錯、一句會被 AI 亂改寫
+  cat > "$T/asr.json" <<'EOF'
+[[0.5, 2.5, "今天用海波费姆做片头"],
+ [3.0, 5.0, "影片剪集其实很简单"],
+ [5.5, 7.0, "改寫測試这一句不能被改写"],
+ [7.5, 8.5, "谢谢林小美"]]
+EOF
+  cat > "$T/glossary.txt" <<'EOF'
+# 測試詞彙表
+林小美
+海波費姆 => HyperFrames   # 常聽錯
+EOF
+}
+t_transcribe_glossary() { # 詞彙表：聽寫提示（每段都帶）＋聽寫後取代；精細度與投影片名詞也要傳給模型
+  asr_segments
+  FAKE_WHISPER_SEGMENTS="$T/asr.json" FAKE_WHISPER_KWARGS="$T/kw.json" .venv/bin/python scripts/transcribe.py "$T/a.mp4" \
+    --out "$T/g.srt" --model large-v3-turbo --beam-size 8 --glossary "$T/glossary.txt" --slides tests/fixtures/slides-zh.pdf
+  expect_contains "$T/g.srt" "今天用HyperFrames做片頭"
+  expect_contains "$T/g.srt" "林小美"
+  python3 - "$T/kw.json" <<'PY' || fail_with "聽寫參數不對：$(cat "$T/kw.json")"
+import json, sys
+k = json.load(open(sys.argv[1], encoding="utf-8"))
+t, m = k["transcribe"], k["model"]
+assert m["args"][0] == "large-v3-turbo", m
+assert t["beam_size"] == 8 and t["best_of"] == 8, t
+hw = t["hotwords"]
+assert hw.startswith("林小美 HyperFrames"), hw          # 使用者的詞彙優先
+assert "Whisper" in hw and "YouTube" in hw, hw        # 投影片上的名詞
+assert "林小美" in t["initial_prompt"] and "繁體" in t["initial_prompt"], t
+PY
+  # 重複套用不會越換越長
+  printf 'Hyper => HyperFrames\n' > "$T/g2.txt"
+  printf '[[0, 1, "Hyper 和 HyperFrames"]]' > "$T/s2.json"
+  FAKE_WHISPER_SEGMENTS="$T/s2.json" .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/g2.srt" --max-chars 0 --glossary "$T/g2.txt" --ai-fix 2>"$T/g2.err"
+  expect_contains "$T/g2.srt" "HyperFrames 和 HyperFrames"
+  ! grep -q "FramesFrames" "$T/g2.srt" || fail_with "取代規則重複套用"
+  expect_contains "$T/g2.err" "略過 AI 校正"          # 沒有 Ollama：略過，不失敗
+  ! .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/x.srt" --glossary "$T/none.txt" 2>/dev/null || fail_with "找不到詞彙表應該失敗"
 }
 t_auto_subtitle() {
   mkdir -p subtitles
@@ -743,6 +796,40 @@ t_pipeline_ai() { # 剪片流程最後產生標題；章節不到 3 個（影片
   expect_contains "$T/pipe-ai2.err" "連不到 Ollama"
 }
 
+t_ai_fix() { # AI 校正字幕：只採用小改、亂改寫的保留原句、詞彙表與投影片當參考、不照做字幕裡的指令
+  asr_segments
+  mock_ollama good || fail_with "假的 Ollama 沒有啟動" || return 1
+  FAKE_WHISPER_SEGMENTS="$T/asr.json" .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/f.srt" \
+    --glossary "$T/glossary.txt" --slides tests/fixtures/slides-zh.pdf --ai-fix --ai-model qwen2.5:7b 2>"$T/f.err"
+  kill "$OLLAMA_PID"
+  expect_contains "$T/f.srt" "影片剪輯其實很簡單"                 # AI 修正同音字
+  expect_contains "$T/f.srt" "改寫測試這一句不能被改寫"           # 改太多：不採用
+  expect_contains "$T/f.srt" "HyperFrames"
+  expect_contains "$T/f.err" "修改 1 句"
+  expect_contains "$OLLAMA_LOG" "參考詞彙：林小美"
+  expect_contains "$OLLAMA_LOG" "Whisper 模型"                    # 投影片內容
+  expect_contains "$OLLAMA_LOG" '"model": "qwen2.5:7b"'
+  # 亂回答：全部保留原句（只轉繁體與詞彙表）
+  mock_ollama evil || return 1
+  FAKE_WHISPER_SEGMENTS="$T/asr.json" .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/e.srt" \
+    --glossary "$T/glossary.txt" --ai-fix 2>"$T/e.err"
+  kill "$OLLAMA_PID"
+  ! grep -q -E "script|不存在" "$T/e.srt" || fail_with "採用了不安全的 AI 回答：$(cat "$T/e.srt")"
+  expect_eq "$(grep -c -- '-->' "$T/e.srt")" 4 "句數不應改變"
+  expect_contains "$T/e.srt" "影片剪集其實很簡單"
+  # 回傳格式壞掉：保留原文、不中斷
+  mock_ollama broken || return 1
+  FAKE_WHISPER_SEGMENTS="$T/asr.json" .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/b.srt" --ai-fix 2>"$T/b.err"
+  kill "$OLLAMA_PID"
+  expect_contains "$T/b.srt" "影片剪集其實很簡單"
+  # 單獨校正既有字幕
+  mock_ollama good || return 1
+  .venv/bin/python scripts/subtitle_fix.py "$T/e.srt" -o "$T/e2.srt" --ai 2>/dev/null
+  kill "$OLLAMA_PID"
+  expect_contains "$T/e2.srt" "影片剪輯其實很簡單"
+  expect_contains "$T/e2.srt" "00:00:03,000 --> 00:00:05,000"
+}
+
 # ── 執行 ──
 groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline security ai web)
 for g in "${groups[@]}"; do
@@ -756,7 +843,8 @@ for g in "${groups[@]}"; do
             run "slides.py 時間表錯誤檢查" t_slides_errors
             run "slide_sync.py 自動判斷換頁" t_slide_sync; run "slide_sync.py 用字幕、關鍵字少" t_slide_sync_srt
             run "speaker_track.py 框一次講者、自動追蹤、子母畫面只顯示講者" t_speaker_track ;;
-    subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
+    subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "transcribe.py 詞彙表、精細度、投影片名詞" t_transcribe_glossary
+               run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
     silence) run "cut-silence.sh 剪靜音" t_cut_silence; run "cut-silence.sh 靜音加速" t_cut_silence_speed
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;
     motion) run "HyperFrames lint" t_motion_lint; run "motion.sh 片頭" t_motion_intro
@@ -772,6 +860,7 @@ for g in "${groups[@]}"; do
               run "sfx.py Freesound 只收 CC0、金鑰不外送" t_sfx_freesound_mock; run "金鑰只存本機、不進版控" t_secrets
               run "本機 PostgreSQL（不開網路連接埠）" t_db; run "pipeline.sh 換頁音效" t_pipeline_sfx ;;
     ai) run "metadata.py 本機 AI 標題與章節（只連本機、擋不安全的回答）" t_metadata
+        run "transcribe.py 本機 AI 校正字幕（只採用小改）" t_ai_fix
         run "pipeline.sh 最後產生標題與章節" t_pipeline_ai ;;
     web) run "網頁介面：安全檢查、上傳、處理、音效、修改、局部重跑" t_web ;;
     *) echo "不認得的群組：$g" >&2; exit 2 ;;

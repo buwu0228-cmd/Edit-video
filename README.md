@@ -131,6 +131,7 @@ edit-video/
 │   ├── metadata.py     # 本機 AI（Ollama）產生標題、說明、章節
 │   ├── burn-subs.sh    # 燒錄字幕
 │   ├── transcribe.py   # Whisper 自動聽寫 → SRT
+│   ├── subtitle_fix.py # 字幕校正：詞彙表取代、本機 AI 修正同音錯字
 │   ├── auto-subtitle.sh # 一鍵：聽寫 + 燒錄
 │   ├── motion.sh       # HyperFrames 片頭／人名條／片尾
 │   ├── clip.sh         # MakeMyClip Editor 一鍵整理口說影片
@@ -170,7 +171,7 @@ scripts/setup.sh
 
 ```bash
 scripts/setup.sh --check              # 只檢查安裝狀態
-scripts/setup.sh --prefetch           # 順便下載 Whisper 字幕模型（small，約 500 MB）
+scripts/setup.sh --prefetch           # 順便下載 Whisper 字幕模型（large-v3-turbo，約 1.6 GB）
 scripts/setup.sh --whisper-cpp        # 另外安裝 whisper.cpp 與模型（MakeMyClip 的字幕功能才需要）
 scripts/setup.sh --no-system          # 不用 brew／apt，只建 Python 環境與 Node 工具
 ```
@@ -517,7 +518,13 @@ python3 scripts/transcribe.py input/a.mp4
 
 | 選項 | 說明 | 預設 |
 | --- | --- | --- |
-| `--model` | `tiny` / `base` / `small` / `medium` / `large-v3`，越大越準但越慢 | `small` |
+| `--model` | `tiny` / `base` / `small` / `medium` / `large-v3-turbo` / `large-v3`，越大越準但越慢；也可給 Hugging Face 上的 CTranslate2 模型名稱或本機資料夾 | `large-v3-turbo` |
+| `--beam-size` | 辨識精細度：`1` 最快、`5` 標準、`8` 較不易選錯字但較慢 | `5` |
+| `--glossary` | 詞彙表檔：專有名詞與「錯 => 對」取代規則（見下方） | 無 |
+| `--slides` | 簡報 PDF：投影片上的英文名稱、標題當聽寫提示與 AI 校正參考 | 無 |
+| `--ai-fix` | 聽寫完用本機 AI（Ollama）校正同音錯字；沒有 Ollama 會略過 | 不校正 |
+| `--ai-model` | AI 校正用的 Ollama 模型 | 自動挑選 |
+| `--compute-type` | 運算精度：`auto`（顯示卡 float16、CPU int8）/ `float32` / `int8` … | `auto` |
 | `--language` | 語言代碼，`auto` 為自動偵測 | `zh` |
 | `--max-chars` | 每行最多字數，`0` 為不換行 | `18` |
 | `--no-traditional` | 不要轉成繁體中文 | 預設會轉繁體 |
@@ -528,13 +535,42 @@ python3 scripts/transcribe.py input/a.mp4
 一鍵完成聽寫和燒錄：
 
 ```bash
-scripts/auto-subtitle.sh input/a.mp4          # 預設 small 模型
-scripts/auto-subtitle.sh input/a.mp4 medium   # 改用 medium 模型
+scripts/auto-subtitle.sh input/a.mp4          # 預設 large-v3-turbo 模型
+scripts/auto-subtitle.sh input/a.mp4 small    # 電腦比較慢時改用 small（錯字較多）
+GLOSSARY=詞彙表.txt scripts/auto-subtitle.sh input/a.mp4   # 加上詞彙表
 ```
 
-第一次使用某個模型時會從 Hugging Face 自動下載（small 約 500 MB）。Whisper 的中文輸出常是簡體，腳本會用 OpenCC 自動轉成台灣繁體用語，中文裡的半形標點也會改成全形；過長的字幕會平均切成兩三行，句尾標點不會單獨落到下一行。
+第一次使用某個模型時會從 Hugging Face 自動下載（large-v3-turbo 約 1.6 GB、small 約 500 MB）。Whisper 的中文輸出常是簡體，腳本會用 OpenCC 自動轉成台灣繁體用語，中文裡的半形標點也會改成全形；過長的字幕會平均切成兩三行，句尾標點不會單獨落到下一行。
 
 `auto` 會先試 faster-whisper，載入失敗（沒安裝，或被 Windows 封鎖）就改用 ffmpeg 內建的 whisper。ffmpeg 引擎的模型（`ggml-<名稱>.bin`）與靜音偵測模型會下載到 `models/`，`--model` 也可以直接給 `.bin` 檔路徑；另外支援 `large-v3-turbo`。
+
+### 減少錯字
+
+字幕依序經過這幾步，每一步都可以單獨開關（細節見 `scripts/subtitle_fix.py`）：
+
+| 步驟 | 做法 | 對錯字的幫助 |
+|---|---|---|
+| 1. 聽寫 | 預設 `large-v3-turbo`（舊版預設 `small` 的中文錯字明顯較多）；`--beam-size` 調精細度 | 最大 |
+| 2. 提示詞 | 詞彙表與投影片上的名詞當提示，**每 30 秒區段都帶著**（不只開頭） | 人名、術語 |
+| 3. 繁體轉換 | OpenCC 轉台灣繁體與用語 | — |
+| 4. 詞彙表取代 | 「錯 => 對」規則直接取代；重複套用結果不變 | 固定會聽錯的詞 |
+| 5. AI 校正（選用） | 本機 Ollama 參考詞彙表與投影片，只修同音字、專有名詞、標點；改太多（改寫、刪句）的一律保留原句 | 同音錯字 |
+
+詞彙表是純文字檔，一行一個：
+
+```
+林小美                       # 專有名詞：聽寫提示、AI 校正參考
+HyperFrames
+海波費姆, 海波 => HyperFrames  # 常聽錯的寫法：直接取代
+```
+
+網頁介面在「更多選項」和「設定」都可以填詞彙表、選模型與精細度；處理完覺得錯字多，在流程頁第 2 步「調整辨識設定」改完按「用新設定重新聽寫」。
+
+已經有的字幕也可以單獨校正：
+
+```bash
+python3 scripts/subtitle_fix.py subtitles/a.srt --glossary 詞彙表.txt --ai -o subtitles/a.fixed.srt
+```
 
 ## SRT 字幕格式範例
 

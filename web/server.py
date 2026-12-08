@@ -49,13 +49,17 @@ DEFAULTS = {
     "slides": True,               # 有 PDF 才會做
     "pip_pos": "tr", "pip_size": 0.28,
     "cut": True, "threshold": "4%", "margin": "0.2s",
-    "subs": True, "model": "small", "language": "zh",
+    "subs": True, "model": "large-v3-turbo", "language": "zh",
+    "beam": 5,                    # 辨識精細度：1 快速、5 標準、8 仔細
+    "glossary": "",               # 詞彙表：專有名詞與「錯 => 對」規則（格式見 scripts/subtitle_fix.py）
+    "ai_fix": True,               # 聽寫完用本機 AI（Ollama）校正錯字；沒有 Ollama 會自動略過
     "name": "", "role": "",
     "sfx_slide": "", "sfx_intro": "", "sfx_vol": 0.5,   # 音效庫的 id
     "title": "", "subtitle": "", "end_card": False, "headline": "", "cta": "",
     "platforms": ["youtube"], "blur": True,
     "ai_meta": True, "ai_model": "",   # 完成後用本機 AI（Ollama）產生標題與章節；模型空白＝自動挑選
 }
+WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"]
 WORK_FILES = {1: "00_denoise.mp4", 3: "00_slides.mp4", 4: "01_cut.mp4"}
 SETTINGS = ROOT / "data" / "settings.json"     # 「設定」頁存的預設值（只在本機）
 
@@ -64,6 +68,8 @@ def user_defaults() -> dict:
     d = dict(DEFAULTS)
     try:
         saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        if "beam" not in saved and saved.get("model") == "small":
+            saved.pop("model")   # 舊版「設定」存下的 small 是當時的預設值，不是刻意選的：改用新的預設模型
         d.update({k: v for k, v in saved.items() if k in DEFAULTS})
     except (OSError, ValueError):
         pass
@@ -238,7 +244,16 @@ class Job:
         if en[0] and start <= 1:
             cmd += ["--denoise", o["denoise"]]
         if en[1]:
-            cmd += ["--model", o["model"], "--language", o["language"]]
+            cmd += ["--model", o["model"], "--beam-size", str(o.get("beam") or 5), "--language", o["language"]]
+            gloss = out / "glossary.txt"
+            if (o.get("glossary") or "").strip():
+                out.mkdir(parents=True, exist_ok=True)
+                gloss.write_text(o["glossary"].strip() + "\n", encoding="utf-8")
+                cmd += ["--glossary", str(gloss)]
+            else:
+                gloss.unlink(missing_ok=True)
+            if o.get("ai_fix"):
+                cmd += ["--ai-fix"] + (["--ai-model", o["ai_model"]] if o.get("ai_model") else [])
             if (out / "transcript.srt").exists() and (start > 2 or self.d.get("transcript_edited")):
                 cmd += ["--transcript", str(out / "transcript.srt")]
         if en[2] and start <= 3:
@@ -538,7 +553,7 @@ class Job:
         out = []
         if self.outdir.exists():
             for f in sorted(self.outdir.iterdir()):
-                if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".srt", ".txt", ".json") and f.name not in ("log.txt", "job.json") and not f.name.startswith("speaker-track"):
+                if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".srt", ".txt", ".json") and f.name not in ("log.txt", "job.json", "glossary.txt") and not f.name.startswith("speaker-track"):
                     out.append({"name": f.name, "size": f.stat().st_size})
         return out
 
@@ -622,6 +637,19 @@ def load_jobs():
 
 
 def check_options(opts: dict):
+    if opts.get("model") not in WHISPER_MODELS:
+        raise ValueError("辨識模型只能是 " + "、".join(WHISPER_MODELS))
+    try:
+        opts["beam"] = int(opts.get("beam") or 5)
+    except (TypeError, ValueError):
+        raise ValueError("辨識精細度要是數字")
+    if not 1 <= opts["beam"] <= 10:
+        raise ValueError("辨識精細度要在 1～10 之間")
+    g = opts.get("glossary") or ""
+    if not isinstance(g, str) or len(g) > 5000:
+        raise ValueError("詞彙表要是文字，最多 5000 字")
+    opts["glossary"] = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", g)
+    opts["ai_fix"] = bool(opts.get("ai_fix"))
     for key in ("sfx_slide", "sfx_intro"):
         if opts.get(key) and not sfx.path_of(opts[key]):
             raise ValueError("找不到選擇的音效")
@@ -1130,6 +1158,8 @@ class Handler(BaseHTTPRequestHandler):
                 newopts.update({k: v for k, v in opts.items() if k in DEFAULTS})
                 check_options(newopts)
                 j.d["options"] = newopts
+                if body.get("retranscribe") and step <= 2:
+                    j.d["transcript_edited"] = False   # 「用新設定重新聽寫」：不沿用舊講稿
                 j.start(step)
                 return self.send_json(j.view())
         except ValueError as e:

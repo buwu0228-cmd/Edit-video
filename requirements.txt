@@ -1,4 +1,4 @@
-faster-whisper>=1.0
+faster-whisper>=1.1   # large-v3-turbo、hotwords
 opencc-python-reimplemented>=0.1.7
 auto-editor>=26
 psycopg[binary]>=3.1
