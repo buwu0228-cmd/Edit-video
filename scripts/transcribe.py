@@ -55,21 +55,51 @@ def fmt_time(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+WORD = re.compile(r"[A-Za-z0-9.%'_-]")   # 英文字、數字：中間不能斷行（paperwo／rk、1／0分鐘）
+
+
+def width(s: str) -> float:
+    """畫面上的寬度：中文、全形字算 1，英文字母、數字、半形符號算 0.5。"""
+    return sum(0.5 if ord(c) < 128 else 1 for c in s)
+
+
 def split_text(text: str, max_chars: int) -> list[str]:
-    """把過長的字幕平均切成多行，每行最多 max_chars 字；標點不會單獨落在行首。"""
-    if max_chars <= 0 or len(text) <= max_chars:
+    """把過長的字幕平均切成多行，每行最寬 max_chars 個中文字（英文字母、數字算半個）。
+    先求行數最少，再求每行一樣長；不在英文字、數字中間斷行；標點、空白不落在行首；
+    附近有標點就在標點後面斷。"""
+    if max_chars <= 0 or width(text) <= max_chars:
         return [text]
-    n = math.ceil(len(text) / max_chars)
-    size = math.ceil(len(text) / n)
-    lines, i = [], 0
-    while i < len(text):
-        j = min(i + size, len(text))
-        # 下一行若以標點開頭，把標點挪到這一行（仍不超過上限）
-        while j < len(text) and text[j] in PUNCT and j - i < max_chars:
-            j += 1
-        lines.append(text[i:j])
-        i = j
-    return lines
+    n = len(text)
+
+    def ok(j):  # 可以在第 j 個字之前斷行嗎
+        return not (text[j] in PUNCT or text[j].isspace()            # 下一行不能以標點、空白開頭
+                    or (WORD.match(text[j - 1]) and WORD.match(text[j])))   # 英文字、數字中間
+
+    def line_cost(i, j):  # text[i:j] 當一行：越接近平均越好，在標點、空白後面斷更好
+        c = (width(text[i:j].strip()) - avg) ** 2
+        if j < n and (text[j - 1] in PUNCT or text[j - 1].isspace()):
+            c -= 4
+        return c
+
+    cuts = [j for j in range(1, n) if ok(j)]
+    for lines_n in range(math.ceil(width(text) / max_chars), n + 1):   # 先求行數最少，再求平均
+        avg = width(text) / lines_n
+        best = {0: (0.0, [])}   # 斷點 → (成本, 之前的斷點)
+        for _ in range(lines_n - 1):
+            nxt = {}
+            for i, (c, path) in best.items():
+                for j in cuts:
+                    if i < j and width(text[i:j].strip()) <= max_chars:
+                        cj = c + line_cost(i, j)
+                        if j not in nxt or cj < nxt[j][0]:
+                            nxt[j] = (cj, path + [j])
+            best = nxt
+        done = [(c + line_cost(i, n), path) for i, (c, path) in best.items() if width(text[i:].strip()) <= max_chars]
+        if done:
+            path = min(done)[1]
+            return [text[a:b].strip() for a, b in zip([0] + path, path + [n])]
+    # 整段是很長的英文（網址等）找不到地方斷：硬切
+    return [text[i:i + max_chars] for i in range(0, n, max_chars)]
 
 
 def fullwidth_punct(text: str) -> str:

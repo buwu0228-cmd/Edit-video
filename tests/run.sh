@@ -480,6 +480,35 @@ t_pipeline_sfx() { # 換頁在 2、5、7.5、10 秒；剪掉 0～1 秒的靜音�
 }
 
 # ── subtitles：Whisper 字幕（假模型） ──
+t_split_text() { # 字幕斷行：不切英文字、數字，標點不在行首，行數最少，每行不超過 18 個中文字寬
+  .venv/bin/python - <<'PY'
+import sys
+sys.path.insert(0, "scripts")
+from transcribe import split_text, width
+cases = {
+    "今天沒有下課，剛好提早10分鐘，後面開放大家提問": None,
+    "所以你要習慣paperwork，才能勝任這個行業。": None,
+    "還有一個，大家以為Google只是讓你拿來找餐廳，沒有喔": None,
+    "但你能不能自由實施？FTO就是freedom to operate，": 2,
+    "戴姆勒是Mercedes-Benz的母公司，大家都知道的車廠": None,
+    "他的商標24號開幕，26號就被人家搶註走了": None,
+}
+bad = []
+for text, want in cases.items():
+    lines = split_text(text, 18)
+    joined = "".join(lines)
+    words = [w for w in __import__("re").findall(r"[A-Za-z0-9.%'-]+", text)]
+    if any(width(l) > 18 for l in lines): bad.append(f"太寬：{lines}")
+    if any(l[:1] in "，。、？！：；" for l in lines): bad.append(f"標點在行首：{lines}")
+    if any(w not in l for w in words for l in [joined]) or any(
+            any(l.endswith(w[:k]) and n.startswith(w[k:]) for w in words for k in range(1, len(w)))
+            for l, n in zip(lines, lines[1:])):
+        bad.append(f"切到英文字或數字：{lines}")
+    if want and len(lines) != want: bad.append(f"應該 {want} 行：{lines}")
+    if len(lines) > 2: bad.append(f"超過兩行：{lines}")
+print("\n".join(bad)); sys.exit(1 if bad else 0)
+PY
+}
 t_transcribe() {
   .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/t.srt" --max-chars 18
   expect_contains "$T/t.srt" "00:00:00,500 --> 00:00:02,500"
@@ -859,7 +888,7 @@ for g in "${groups[@]}"; do
             run "slides.py 時間表錯誤檢查" t_slides_errors
             run "slide_sync.py 自動判斷換頁" t_slide_sync; run "slide_sync.py 用字幕、關鍵字少" t_slide_sync_srt
             run "speaker_track.py 框一次講者、自動追蹤、子母畫面只顯示講者" t_speaker_track ;;
-    subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
+    subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "字幕斷行：不切英文字、數字" t_split_text; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
     silence) run "cut-silence.sh 剪靜音" t_cut_silence; run "cut-silence.sh 靜音加速" t_cut_silence_speed
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;
     motion) run "HyperFrames lint" t_motion_lint; run "motion.sh 片頭" t_motion_intro
