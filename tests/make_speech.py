@@ -39,9 +39,10 @@ def main():
     p.add_argument("--delay", type=float, default=7.3)
     p.add_argument("--len", type=float, default=60)
     p.add_argument("--rate", type=float, default=1.0)
+    p.add_argument("--seed", type=int, default=7, help="換一個數字＝另一段不同的「說話」")
     a = p.parse_args()
     rng = np.random.default_rng(1)
-    s = speech(a.len + 10)
+    s = speech(a.len + 10, a.seed)
     cam = 0.15 * s[: int(a.len * SR)] + 0.01 * rng.standard_normal(int(a.len * SR))
     # 錄音：從 delay 秒開始；時鐘快 rate 倍＝錄音的 1 秒對到影片的 1/rate 秒
     n = int((a.len - a.delay + 5) * SR)

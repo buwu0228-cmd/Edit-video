@@ -675,13 +675,7 @@ t_audio_sync() {
 }
 t_audio_sync_mismatch() { # 不同場的錄音：要停下來說明，不能給錯的結果
   make_rec
-  .venv/bin/python tests/make_speech.py "$T/other_cam.wav" "$T/other.wav" --len 40 2>/dev/null
-  python3 - "$T/other.wav" <<'PY'
-import sys, wave, numpy as np
-w = wave.open(sys.argv[1]); x = np.frombuffer(w.readframes(w.getnframes()), "<i2")
-rng = np.random.default_rng(99); x = rng.permutation(x.reshape(-1, 1600)).reshape(-1)  # 打亂節奏
-o = wave.open(sys.argv[1], "wb"); o.setnchannels(1); o.setsampwidth(2); o.setframerate(16000); o.writeframes(x.tobytes())
-PY
+  .venv/bin/python tests/make_speech.py "$T/other_cam.wav" "$T/other.wav" --len 40 --seed 99   # 另一場的講話
   if .venv/bin/python scripts/audio_sync.py "$T/gray60.mp4" "$T/other.wav" -o "$T/bad.json" --win 10 2>"$T/bad.log"; then
     fail_with "對不上的錄音應該失敗"
   fi
