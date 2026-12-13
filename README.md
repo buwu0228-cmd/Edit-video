@@ -611,7 +611,7 @@ tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subt
 
 每次推送到 `main` 或開 Pull Request 時，GitHub Actions 會自動：
 
-- **語法檢查**：`bash -n`、ShellCheck、Python 編譯檢查
+- **語法檢查**：`bash -n`、ShellCheck、Python 編譯檢查；`tests/check_system_python.py` 確認用系統 `python3` 執行的程式碼只用內建模組（numpy 等第三方套件只裝在 `.venv`，要用 `.venv/bin/python`）
 - **Ubuntu**：執行 `scripts/setup.sh` 後跑全部測試
 - **macOS**：執行 `scripts/setup.sh` 後跑 basic、denoise、slides、subtitles、silence、ff 測試，確認 Homebrew 安裝流程正常
 

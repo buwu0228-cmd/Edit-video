@@ -56,7 +56,7 @@ video_ok_for() { # 影片 平台
   python3 "$TOOLS/check.py" "$1" --platform "$2" --no-loudness --json 2>/dev/null | python3 -c '
 import json, sys
 sys.path.insert(0, sys.argv[1])
-from _platforms import PLATFORMS
+from _platforms import PLATFORMS  # system-python: ok（ffmpeg-skill 的模組，只用內建模組）
 fr = PLATFORMS[sys.argv[2]]["frame"]
 try:
     d = json.load(sys.stdin)
@@ -70,7 +70,7 @@ sys.exit(0 if d.get("status") == "completed" and not fails and "audio" in rows a
 }
 # 平台的音量規格（LUFS、true peak）
 loudness_spec() {
-  python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from _platforms import PLATFORMS; s = PLATFORMS[sys.argv[2]]['spec']; print(s['lufs'], s['tp'])" "$TOOLS" "$1"
+  python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from _platforms import PLATFORMS; s = PLATFORMS[sys.argv[2]]['spec']; print(s['lufs'], s['tp'])" "$TOOLS" "$1"  # system-python: ok（_platforms 是 ffmpeg-skill 的模組，只用內建模組）
 }
 
 # 平台名稱 → export.py preset 與 check.py platform
