@@ -42,3 +42,7 @@ __pycache__/
 data/
 .secrets/
 assets/sfx/library/
+
+# 本機的原始檔與虛擬環境連結（不進版控）
+Primitive/
+.venv

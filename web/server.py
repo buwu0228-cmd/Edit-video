@@ -176,6 +176,30 @@ def read_slide_times(path: Path) -> list:
     return rows
 
 
+# ── 整體進度估計 ──
+# 每一步處理 1 秒影片大約要幾秒（以原始影片長度計），沒有紀錄時用這些值；
+# 每次處理完都會記下實際花費（job.json 的 timing），之後改用這台電腦的實際速度（取中位數）。
+STEP_RATE = {"1": 0.10, "2:tiny": 0.03, "2:base": 0.05, "2:small": 0.08, "2:medium": 0.15, "2:large-v3": 0.25,
+             "2:breeze": 0.25, "3": 0.17, "4": 0.20, "5": 0.15, "6": 0.15, "7": 0.30, "8": 0.25}
+STEP_FLOOR = {"6": 20, "7": 30}   # 不管影片多短都要的時間（HyperFrames 渲染片頭片尾、人名條）
+
+
+def step_key(n: int, model: str = "") -> str:
+    return f"2:{model}" if n == 2 else str(n)
+
+
+def learned_rates() -> dict:
+    """過去完成的工作：每一步每秒影片實際花幾秒（中位數）。"""
+    seen = {}
+    for j in list(JOBS.values()):
+        dur = j.d.get("duration") or 0
+        if dur < 30:
+            continue
+        for k, secs in (j.d.get("timing") or {}).items():
+            seen.setdefault(k, []).append(secs / dur)
+    return {k: sorted(v)[len(v) // 2] for k, v in seen.items()}
+
+
 # ── 工作 ──
 class Job:
     lock = threading.Lock()
@@ -310,7 +334,8 @@ class Job:
                 else:
                     steps.append("todo")
             self.d.update(status="running", steps=steps, started=time.time(), ended=None, error="", start_step=step,
-                          progress=None, warnings=[])
+                          progress=None, warnings=[], current=0)
+            self._step_t0 = None
             self.log = []
             self.save()
         threading.Thread(target=self._run, args=(step,), daemon=True).start()
@@ -332,7 +357,44 @@ class Job:
         else:
             tmp.unlink(missing_ok=True)
 
+    def _record_step(self):
+        """記下剛做完那一步實際花的時間，之後估計預計完成時間用。"""
+        n, t0 = self.d.get("current"), getattr(self, "_step_t0", None)
+        if n and t0 and (self.d.get("steps") or [""] * 8)[n - 1] == "run":
+            self.d.setdefault("timing", {})[step_key(n, self.d["options"].get("model", ""))] = round(time.time() - t0, 1)
+
+    def estimate(self, n: int, rates: dict) -> float:
+        """第 n 步預計要幾秒。"""
+        k = step_key(n, self.d["options"].get("model", ""))
+        rate = rates.get(k) or STEP_RATE.get(k) or 0.15
+        return max(rate * (self.d.get("duration") or 0), STEP_FLOOR.get(str(n), 5))
+
+    def overall(self):
+        """處理中：整體百分比、剩幾秒、預計幾點完成。"""
+        if self.d.get("status") != "running" or not self.d.get("steps"):
+            return None
+        now, rates = time.time(), learned_rates()
+        st, cur = self.d["steps"], self.d.get("current") or 0
+        remain = 0.0
+        for i, s in enumerate(st, 1):
+            if s == "todo" and i != cur:
+                remain += self.estimate(i, rates)
+        if cur and st[cur - 1] == "run":
+            el = now - (getattr(self, "_step_t0", None) or now)
+            p = self.d.get("progress") or {}
+            if p.get("eta") is not None:
+                remain += p["eta"]
+            else:  # 還沒有進度可看：用估計值；已經超過估計就再算一成
+                est = self.estimate(cur, rates)
+                remain += max(est - el, est * 0.1)
+        spent = now - (self.d.get("started") or now)
+        todo = [i for i, s in enumerate(st, 1) if s in ("done", "todo", "run")]   # 這一次要做的步驟（沿用的不算）
+        return {"frac": spent / (spent + remain) if spent + remain > 0 else 0, "eta": remain, "finish": now + remain,
+                "step": todo.index(cur) + 1 if cur in todo else 0, "steps": len(todo),
+                "learned": any(step_key(i, self.d["options"].get("model", "")) in rates for i in todo)}
+
     def _set_step(self, n: int):
+        self._record_step()
         st = self.d["steps"]
         for i in range(n - 1):
             if st[i] == "run":
@@ -360,7 +422,7 @@ class Job:
                 return
             frac = float(m.group(1)) / float(m.group(2))
         frac = max(0.0, min(frac, 0.99))
-        el = time.time() - getattr(self, "_step_t0", time.time())
+        el = time.time() - (getattr(self, "_step_t0", None) or time.time())
         self.d["progress"] = {"frac": frac, "eta": el * (1 - frac) / frac if frac > 0.02 else None}
     def _run(self, step: int):
         try:
@@ -400,6 +462,7 @@ class Job:
                 self.d.setdefault("warnings", []).append("平台輸出或規格檢查有項目沒通過，詳見處理紀錄")
             code = 0
         if code == 0:
+            self._record_step()
             self.d["steps"] = ["done" if s in ("run", "todo") else s for s in st]
             self.d["status"] = "done"
         else:
@@ -555,6 +618,7 @@ class Job:
         v["work_bytes"] = sum(f.stat().st_size for f in work.glob("*") if f.is_file()) if work.exists() else 0
         v["free_bytes"] = shutil.disk_usage(JOBS_DIR if JOBS_DIR.exists() else ROOT).free
         v["enabled"] = self.enabled()
+        v["overall"] = self.overall()
         v["outputs"] = self.outputs()
         v["confirms"] = self.confirms()
         v["meta"] = self.d.get("meta")
