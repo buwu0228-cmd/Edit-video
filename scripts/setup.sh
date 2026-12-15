@@ -6,7 +6,7 @@
 #   --no-system          不用 brew／apt 安裝系統套件（只建 Python 環境、準備 Node 工具）
 #   --whisper-cpp [模型] 另外安裝 whisper.cpp 並下載模型（MakeMyClip 字幕用），模型預設 small
 #                        可用 tiny / base / small / medium / large-v3
-#   --prefetch [模型]    預先下載 faster-whisper 模型（Whisper 字幕用），預設 small
+#   --prefetch [模型]    預先下載 faster-whisper 模型（Whisper 字幕用），預設 large-v3-turbo（約 1.6 GB）
 #   --no-db              不建立本機 PostgreSQL 資料庫（沒有資料庫也能剪片，只是不留紀錄）
 #   --no-freshclam       不下載 ClamAV 病毒碼（CI 預設不下載，測試用 tests/fixtures 的測試病毒碼）
 #
@@ -38,7 +38,7 @@ while [ $# -gt 0 ]; do
     --whisper-cpp)
       if [ $# -ge 2 ] && [[ "$2" != --* ]]; then whispercpp="$2"; shift 2; else whispercpp="small"; shift; fi ;;
     --prefetch)
-      if [ $# -ge 2 ] && [[ "$2" != --* ]]; then prefetch="$2"; shift 2; else prefetch="small"; shift; fi ;;
+      if [ $# -ge 2 ] && [[ "$2" != --* ]]; then prefetch="$2"; shift 2; else prefetch="large-v3-turbo"; shift; fi ;;
     --no-db) with_db=0; shift ;;
     --no-freshclam) freshclam=0; shift ;;
     -h|--help) usage ;;

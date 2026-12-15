@@ -11,6 +11,7 @@ cut.json 只用到 speed 1 的片段（被剪掉的段落 speed 是 99999）；�
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,15 @@ def keep_ranges(cut):
         else:
             merged.append((a, b))
     return fps, merged
+
+
+def filter_file_opt(stream: str) -> str:
+    """從檔案讀濾鏡的選項：ffmpeg 7.1 起是 -/filter:v（舊的 -filter_script 已停用），
+    6.x～7.0 只有 -filter_script:v（例如 Ubuntu 24.04 內建的 6.1）。"""
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-version"], capture_output=True, text=True).stdout
+    m = re.search(r"ffmpeg version n?(\d+)\.(\d+)", out)
+    new = (int(m.group(1)), int(m.group(2))) >= (7, 1) if m else True   # 開發版（N-xxxxx）當成新版
+    return f"-/filter:{stream}" if new else f"-filter_script:{stream}"
 
 
 def tree(seg, var, scale=None):
@@ -70,14 +80,16 @@ def main():
             f.write(f"fps={fps},select={tree(keep, 'n')},setpts=N/({fps})/TB")
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-stats", "-y", "-i", a.video]
         if a.audio_from:
-            cmd += ["-i", a.audio_from, "-/filter:v", vf, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+            cmd += ["-i", a.audio_from, filter_file_opt("v"), vf, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
         else:
             af = os.path.join(td, "a.txt")
             with open(af, "w") as f:
                 f.write(f"aselect={tree(keep, 't', float(1 / fps))},asetpts=N/SR/TB")
-            cmd += ["-/filter:v", vf, "-/filter:a", af, "-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k"]
+            cmd += [filter_file_opt("v"), vf, filter_file_opt("a"), af, "-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k"]
+        # 舊版剪好的聲音（AAC）常比畫面短幾十毫秒，用 -shortest 會少掉最後幾格：改用格數決定長度
+        cmd += ["-frames:v", str(frames)] if a.audio_from else ["-shortest"]
         cmd += ["-r", str(fps), "-c:v", "libx264", "-crf", crf, "-preset", preset, "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart", "-shortest", a.output]
+                "-movflags", "+faststart", a.output]
         if subprocess.run(cmd).returncode != 0:
             sys.exit("錯誤：ffmpeg 剪輯失敗")
     got = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",

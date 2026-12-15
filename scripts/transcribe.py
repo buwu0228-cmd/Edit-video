@@ -17,8 +17,21 @@
     python3 scripts/transcribe.py input/a.mp4 --model breeze      # 台灣華語＋中英夾雜（聯發科 Breeze-ASR-25）
     python3 scripts/transcribe.py --slide-terms 簡報.pdf > terms.txt  # 從投影片取出專有名詞
 
-專有名詞（--glossary）：檔案裡的詞會當成提示詞（第一段）與熱詞（每一段），
-讓模型認得人名、校名、法律用語等不常見的詞；聽錯同音字時最有效。
+    python3 scripts/transcribe.py input/a.mp4 --glossary 詞彙表.txt --slides 簡報.pdf --ai-fix
+
+處理流程：聽寫 → 繁體轉換 → 詞彙表取代 → 略過「只有名詞清單」的幻覺段落 → AI 校正（選用）→ 標點與斷行
+（校正的細節見 scripts/subtitle_fix.py）
+
+模型（--model，預設 large-v3-turbo，第一次使用時自動下載）：
+  tiny / base / small  快，但中文錯字多
+  medium               較準、較慢
+  large-v3-turbo       預設：準確度接近 large-v3，速度快很多
+  large-v3             最準、最慢（建議有 NVIDIA 顯示卡）
+  breeze / breeze-taigi  本機轉換好的聯發科 Breeze-ASR（台灣華語／台語），見 README
+  也可以給 CTranslate2 模型資料夾（只限 faster-whisper 引擎）
+
+詞彙表（--glossary）：一行一個專有名詞（也可用空白、頓號分隔），會當成提示詞與熱詞（每一段），
+讓模型認得人名、校名、法律用語等不常見的詞；常聽錯的寫法寫成「錯 => 對」，聽寫後直接取代。
 """
 import argparse
 import math
@@ -42,6 +55,9 @@ LOCAL_MODELS = {
     "breeze-taigi": Path.home() / ".local/share/whisper-models/breeze-asr-26-ct2",  # 聯發科 Breeze-ASR-26：台語
 }
 GGML_MODELS = ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"]
+DEFAULT_MODEL = "large-v3-turbo"   # 舊版預設 small 的中文錯字明顯較多
+# 辨識精細度（beam search 寬度）：越大越不容易選錯字，但越慢
+BEAM = {"fast": 1, "normal": 5, "careful": 8}
 TIME_RE = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
 CJK = r"[㐀-鿿豈-﫿]"
 PUNCT = "，。、！？；：,.!?;:…」』）)"
@@ -173,15 +189,14 @@ def slide_terms(pdf: str, limit: int = 60) -> list:
 
 
 def read_glossary(path: str) -> list:
-    terms, seen = [], set()
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
-    text = re.sub(r"(?m)#.*$", "", text)  # 註解
-    for t in re.split(r"[\s、，,;；]+", text):
-        t = t.strip()
-        if t and t not in seen:
-            seen.add(t)
-            terms.append(t)
-    return terms
+    """詞彙表裡的專有名詞（「錯 => 對」只取正確的寫法）。格式見 subtitle_fix.Glossary。"""
+    return load_glossary(path).terms
+
+
+def load_glossary(path):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import subtitle_fix
+    return subtitle_fix.Glossary.load(path) if path else subtitle_fix.Glossary()
 
 
 def join_terms(terms: list, max_chars: int) -> str:
@@ -249,14 +264,16 @@ def run_faster_whisper(WhisperModel, src: Path, args, lang, prompt, hotwords=Non
         elif device == "auto":
             print("找不到可用的 CUDA 函式庫，改用 CPU 聽寫", file=sys.stderr)
             device = "cpu"
-    compute_type = "int8" if device in ("cpu", "auto") else "float16"
-    print(f"載入模型 {args.model}（第一次會自動下載）…", file=sys.stderr)
+    # 運算精度：顯示卡 float16；CPU int8（快、省記憶體，準確度略低），--compute-type float32 可改
+    compute_type = args.compute_type if args.compute_type != "auto" else ("int8" if device in ("cpu", "auto") else "float16")
+    print(f"載入模型 {args.model}（精度 {compute_type}，第一次會自動下載）…", file=sys.stderr)
     name = str(LOCAL_MODELS.get(args.model, args.model))
     if args.model in LOCAL_MODELS and not Path(name).is_dir():
         sys.exit(f"找不到模型 {args.model}：{name}（要先轉換，見 README）")
     model = WhisperModel(name, device=device, compute_type=compute_type)
     segments, info = model.transcribe(
         str(src), language=lang, vad_filter=not args.no_vad, initial_prompt=prompt, hotwords=hotwords,
+        beam_size=args.beam_size, best_of=args.beam_size,
         # 逐字時間讓字幕對齊實際說話；不沿用前文，避免 large-v3 在長影片上時間塌成固定 1 秒、越切越碎
         word_timestamps=True, condition_on_previous_text=False)
     if lang is None:
@@ -352,14 +369,31 @@ def run_ffmpeg_whisper(src: Path, args, lang):
     return segs, lang
 
 
+def write_srt(out: Path, cues, max_chars: int) -> int:
+    count = 0
+    with out.open("w", encoding="utf-8") as f:
+        for start, end, text in cues:
+            count += 1
+            lines = "\n".join(split_text(text, max_chars))
+            f.write(f"{count}\n{fmt_time(start)} --> {fmt_time(end)}\n{lines}\n\n")
+    return count
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Whisper 自動產生 SRT 字幕")
     p.add_argument("input", nargs="?", help="影片或音訊檔")
     p.add_argument("--out", help="輸出 SRT 路徑（預設 subtitles/<檔名>.srt）")
-    p.add_argument("--model", default="small",
-                   help="模型：tiny / base / small / medium / large-v3 / breeze（台灣華語）/ breeze-taigi（台語），"
-                        "或 CTranslate2 模型資料夾（預設 small）")
-    p.add_argument("--glossary", help="專有名詞表（每行一個，或用空白、頓號分隔）")
+    p.add_argument("--model", default=os.environ.get("WHISPER_MODEL", DEFAULT_MODEL),
+                   help="模型：tiny / base / small / medium / large-v3-turbo / large-v3 / breeze（台灣華語）/ "
+                        f"breeze-taigi（台語），或 CTranslate2 模型資料夾（預設 {DEFAULT_MODEL}）")
+    p.add_argument("--beam-size", type=int, default=5,
+                   help="辨識精細度：1 最快、5 標準（預設）、8 較不易選錯字但較慢")
+    p.add_argument("--compute-type", default="auto",
+                   help="運算精度：auto（預設：顯示卡 float16、CPU int8）/ int8 / float16 / float32")
+    p.add_argument("--glossary", help="詞彙表：專有名詞（每行一個，或用空白、頓號分隔）與「錯 => 對」取代規則")
+    p.add_argument("--slides", help="簡報 PDF：投影片上的名詞加進詞彙表，投影片文字也給 AI 校正參考")
+    p.add_argument("--ai-fix", action="store_true", help="聽寫完用本機 AI（Ollama）校正同音錯字")
+    p.add_argument("--ai-model", default="", help="AI 校正用的 Ollama 模型（預設自動挑選）")
     p.add_argument("--no-hotwords", action="store_true", help="專有名詞只當提示詞，不當熱詞（熱詞偶爾會被整串塞進字幕）")
     p.add_argument("--slide-terms", metavar="PDF", help="只列出投影片裡的專有名詞（給 --glossary 用）後結束")
     p.add_argument("--language", default="zh", help="語言代碼，預設 zh；auto 為自動偵測")
@@ -408,18 +442,35 @@ def main() -> int:
         print("ffmpeg 沒有 whisper 濾鏡（需要 8.0 以上、有啟用 whisper 的版本）", file=sys.stderr)
         return 1
 
+    if args.beam_size < 1:
+        print("--beam-size 至少是 1", file=sys.stderr)
+        return 1
+
+    # 詞彙：使用者的詞彙表優先，再加上投影片裡的名詞
+    import subtitle_fix
+    glossary = load_glossary(args.glossary)
+    slide_text = ""
+    if args.slides:
+        slide_text = subtitle_fix.pdf_text(args.slides)
+        glossary.merge(subtitle_fix.Glossary(slide_terms(args.slides)))
+    terms = glossary.terms
+    if terms or glossary.rules:
+        print(f"詞彙表：{len(terms)} 個專有名詞、{len(glossary.rules)} 條取代規則", file=sys.stderr)
+
+    # ① 聽寫
     if backend == "faster-whisper":
         prompt, hotwords = ("以下是繁體中文的句子。" if want_trad else None), None
-        if args.glossary:
-            terms = read_glossary(args.glossary)
-            if terms:
-                # 熱詞每一段都會用到，太長會讓模型硬塞這些詞，所以只放最重要的前面幾個
-                # 熱詞只放短詞（長句子當熱詞會被硬塞進字幕）；完整清單放在提示詞
-                hotwords = None if args.no_hotwords else (join_terms([t for t in terms if len(t) <= 6], 60) or None)
-                prompt = (prompt or "") + "用語：" + join_terms(terms, 150) + "。"
-                print(f"專有名詞 {len(terms)} 個，熱詞：{hotwords}", file=sys.stderr)
+        if terms:
+            # 熱詞每一段都會用到，太長會讓模型硬塞這些詞，所以只放最重要的前面幾個
+            # 熱詞只放短詞（長句子當熱詞會被硬塞進字幕）；完整清單放在提示詞
+            hotwords = None if args.no_hotwords else (join_terms([t for t in terms if len(t) <= 6], 60) or None)
+            prompt = (prompt or "") + "用語：" + join_terms(terms, 150) + "。"
+            print(f"專有名詞 {len(terms)} 個，熱詞：{hotwords}", file=sys.stderr)
+        print(f"聽寫中（beam {args.beam_size}）…", file=sys.stderr)
         segments, detected = run_faster_whisper(WhisperModel, src, args, lang, prompt, hotwords)
     else:
+        if terms:
+            print("提示：ffmpeg 引擎不支援提示詞，詞彙表只用在聽寫後的取代與 AI 校正", file=sys.stderr)
         segments, detected = run_ffmpeg_whisper(src, args, lang)
 
     converter = None
@@ -431,24 +482,33 @@ def main() -> int:
         except ImportError:
             print("提示：未安裝 opencc，字幕可能是簡體中文。", file=sys.stderr)
 
-    glossary_terms = read_glossary(args.glossary) if args.glossary else []
-    count = 0
-    with out.open("w", encoding="utf-8") as f:
-        for start, end, text in segments:
-            text = text.strip()
-            if not text:
-                continue
-            if converter:
-                text = converter.convert(text)
-            if is_term_dump(text, glossary_terms):
-                print(f"[{fmt_time(start)}] 略過（只是專有名詞清單，不是說話內容）：{text}", file=sys.stderr)
-                continue
-            if detected in (None, "zh"):
-                text = fullwidth_punct(text)
-            count += 1
-            lines = "\n".join(split_text(text, args.max_chars))
-            f.write(f"{count}\n{fmt_time(start)} --> {fmt_time(end)}\n{lines}\n\n")
-            print(f"[{fmt_time(start)}] {text}", file=sys.stderr)
+    # ② 繁體轉換 ③ 詞彙表取代 ④ 略過熱詞幻覺
+    cues = []
+    for start, end, text in segments:
+        text = text.strip()
+        if not text:
+            continue
+        if converter:
+            text = converter.convert(text)
+        text = glossary.apply(text)
+        if is_term_dump(text, terms):
+            print(f"[{fmt_time(start)}] 略過（只是專有名詞清單，不是說話內容）：{text}", file=sys.stderr)
+            continue
+        cues.append([start, end, text])
+        print(f"[{fmt_time(start)}] {text}", file=sys.stderr)
+
+    # ⑤ AI 校正（再取代一次：AI 偶爾會把專有名詞改回去）
+    if args.ai_fix and cues:
+        fixed, _ = subtitle_fix.ai_correct([c[2] for c in cues], glossary, slide_text, args.ai_model,
+                                           detected or "zh", log=lambda m: print(m, file=sys.stderr))
+        for c, t in zip(cues, fixed):
+            c[2] = glossary.apply(t)
+
+    # ⑥ 標點、斷行
+    if detected in (None, "zh"):
+        for c in cues:
+            c[2] = fullwidth_punct(c[2])
+    count = write_srt(out, cues, args.max_chars)
 
     print(f"已輸出：{out}（共 {count} 段）")
     return 0

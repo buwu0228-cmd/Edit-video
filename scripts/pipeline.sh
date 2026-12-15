@@ -6,11 +6,14 @@
 # 降噪（ffmpeg-skill）
 #   --denoise [強度]         去除聲音雜音，強度 light / medium（預設）/ strong
 # 聽寫（Whisper，只聽一次，字幕和自動換頁共用）
-#   --model 模型             tiny / base / small（預設）/ medium / large-v3
+#   --model 模型             tiny / base / small / medium / large-v3-turbo（預設）/ large-v3
+#   --beam-size 數字         辨識精細度：1 最快、5 標準（預設）、8 較不易選錯字但較慢
 #   --language 代碼          語音語言，預設 zh
-#   --transcript 檔案        不聽寫，沿用這個講稿（原始影片時間的 SRT，例如上次的 transcript.srt）
-#   --glossary 檔案          專有名詞表（每行一個或用空白、頓號分隔），提示模型認得這些詞
+#   --glossary 詞彙表.txt    專有名詞（每行一個或用空白、頓號分隔），提示模型認得這些詞；
+#                            常聽錯的寫成「錯 => 對」，聽寫後直接取代（格式見 scripts/subtitle_fix.py）
 #                            有給 --slides 時會自動加上投影片裡的用語
+#   --ai-fix                 聽寫完用本機 AI（Ollama）校正同音錯字（模型同 --ai-model），投影片文字當參考
+#   --transcript 檔案        不聽寫，沿用這個講稿（原始影片時間的 SRT，例如上次的 transcript.srt）
 #   聽寫一律用降噪前的聲音（降噪對人耳好聽，但會讓辨識變差），降噪只用在成品
 # 外部錄音（手機、錄音筆，比攝影機收音清楚時用來校正字幕；詳見 docs/外部錄音與字幕校正.md）
 #   --audio 錄音檔           自動對齊影片（時間差、時鐘漂移），聽寫錄音，換算成影片時間存成
@@ -113,7 +116,7 @@ in="$1"; shift
 denoise="" audio="" audio_models=""
 slides="" slide_times="" slide_anchors="" pip_pos="" pip_size="" speaker_track=""
 cut=1 threshold="4%" margin="0.2s" cut_map=""
-subs=1 model="small" language="zh" srt="" transcript="" glossary=""
+subs=1 model="large-v3-turbo" beam="5" language="zh" srt="" transcript="" glossary="" ai_fix=0
 name="" role="" name_at=2 sfx_slide="" sfx_intro="" sfx_vol=0.5
 title="" subtitle="" end_card=0 headline="" cta="" accent=""
 platforms="youtube" fit="pad" blur=0 deliver=1 outdir=""
@@ -136,6 +139,8 @@ while [ $# -gt 0 ]; do
     --cut-map) cut_map="$2"; shift 2 ;;
     --no-subs) subs=0; shift ;;
     --model) model="$2"; shift 2 ;;
+    --beam-size) beam="$2"; shift 2 ;;
+    --ai-fix) ai_fix=1; shift ;;
     --language) language="$2"; shift 2 ;;
     --srt) srt="$2"; shift 2 ;;
     --transcript) transcript="$2"; shift 2 ;;
@@ -166,6 +171,7 @@ done
 [ -z "$transcript" ] || [ -f "$transcript" ] || die "找不到講稿：$transcript"
 [ -z "$glossary" ] || [ -f "$glossary" ] || die "找不到專有名詞表：$glossary"
 [ -z "$cut_map" ] || [ -f "$cut_map" ] || die "找不到剪輯時間軸：$cut_map"
+[[ "$beam" =~ ^[1-9][0-9]?$ ]] || die "--beam-size 要是 1～99 的整數"
 [ -z "$sfx_slide" ] || [ -f "$sfx_slide" ] || die "找不到音效：$sfx_slide"
 [ -z "$sfx_intro" ] || [ -f "$sfx_intro" ] || die "找不到音效：$sfx_intro"
 [[ "$sfx_vol" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--sfx-vol 要是數字，例如 0.5"
@@ -242,7 +248,7 @@ make_glossary() {
   [ -n "$glossary$slides" ] || return 0
   if [ ! -s "$work/glossary.txt" ]; then
     : > "$work/glossary.txt"
-    [ -z "$glossary" ] || cat "$glossary" >> "$work/glossary.txt"
+    [ -z "$glossary" ] || { cat "$glossary"; echo; } >> "$work/glossary.txt"   # echo：最後一行沒換行時不跟投影片的詞黏在一起
     [ -z "$slides" ] || "$PY" "$DIR/transcribe.py" --slide-terms "$slides" >> "$work/glossary.txt" || true
   fi
   gopts=(--glossary "$work/glossary.txt")
@@ -253,7 +259,12 @@ if [ "$need_transcript" -eq 1 ]; then
   else
     step "2. 聽寫（Whisper）"
     : > "$work/glossary.txt"; make_glossary
-    "$PY" "$DIR/transcribe.py" "$asr_src" --model "$model" --language "$language" --out "$outdir/transcript.srt" ${gopts[@]+"${gopts[@]}"}
+    topts=(--model "$model" --beam-size "$beam" --language "$language")
+    # AI 校正：投影片文字當參考（投影片的名詞 make_glossary 已經加進詞彙表）
+    if [ "$ai_fix" -eq 1 ]; then
+      topts+=(--ai-fix); [ -n "$ai_model" ] && topts+=(--ai-model "$ai_model"); [ -n "$slides" ] && topts+=(--slides "$slides")
+    fi
+    "$PY" "$DIR/transcribe.py" "$asr_src" "${topts[@]}" --out "$outdir/transcript.srt" ${gopts[@]+"${gopts[@]}"}
   fi
 fi
 
