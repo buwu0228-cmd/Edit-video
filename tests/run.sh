@@ -2,7 +2,7 @@
 # 端對端測試：用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出
 #
 # 用法：tests/run.sh [群組…]
-#   群組：basic denoise slides subtitles silence motion ff clip pipeline security web（不指定則全部執行）
+#   群組：basic denoise slides subtitles silence motion ff clip pipeline sync security ai web（不指定則全部執行）
 #   例：tests/run.sh basic subtitles
 #
 # 需要先執行 scripts/setup.sh。字幕測試使用 tests/mock 的假 Whisper，不會下載模型。
@@ -272,8 +272,19 @@ t_web() {
   expect_contains <(curl -s "${H[@]}" -T "$T/eicar.com" "$B/api/sfx/upload?name=boom.mp3&license=CC0-1.0") "偵測到病毒"
   id="$(curl -s "${H[@]}" -X POST "$B/api/jobs" -d "{\"video\":\"$v\",\"pdf\":\"$p\",\"options\":{\"denoise\":null,\"cut\":false,\"platforms\":[],\"sfx_slide\":\"builtin-ding\"}}" | jq_ 'd["id"]')"
   wait_job() { for _ in $(seq 120); do st="$(curl -s "$B/api/jobs/$id" | jq_ 'd["status"]')"; [ "$st" = running ] || break; sleep 1; done; }
+  # 處理中：整體進度（百分比、剩餘秒數、預計完成時間、第幾步）
+  ov="$(curl -s "$B/api/jobs/$id" | jq_ '"ok" if d["status"] != "running" or (d.get("overall") and 0 <= d["overall"]["frac"] <= 1 and d["overall"]["eta"] >= 0 and d["overall"]["finish"] > 0 and d["overall"]["steps"] >= 1) else d.get("overall")')"
+  expect_contains <(echo "$ov") "ok"
   wait_job
   expect_eq "$st" "done" "第一次處理"
+  # 完成後：不再有整體進度；記下每一步實際花的時間，下次估計用
+  expect_eq "$(curl -s "$B/api/jobs/$id" | jq_ 'd.get("overall")')" "None"
+  python3 - "$id" <<'PY' || fail_with "沒有記下各步驟花的時間"
+import json, sys, glob
+f = glob.glob(f"output/web/{sys.argv[1]}/job.json")
+t = json.load(open(f[0]))["timing"] if f else {}
+sys.exit(0 if any(k.startswith("2:") for k in t) and "3" in t and all(v >= 0 for v in t.values()) else 1)
+PY
   expect_cues <(curl -s "$B/api/jobs/$id/slides" | python3 -c '
 import json,sys
 for r in json.load(sys.stdin)["rows"]: print("%d:%04.1f %s" % (r["time"] // 60, r["time"] % 60, r["page"]))') "1@0.0 2@3.0 3@6.0 4@8.9"
@@ -334,7 +345,7 @@ d=json.load(sys.stdin); d["cues"][0]["text"]="網頁校對"; print(json.dumps(d)
   expect_contains "output/web/$id/glossary.txt" "剪集 => 剪輯"
   curl -s "$B/api/jobs/$id" > "$T/job2.json"
   expect_contains "$T/job2.json" "個專有名詞、1 條取代規則"
-  expect_contains "$T/job2.json" "提示詞：林小美 剪輯 Whisper"     # 使用者詞彙優先，再加上投影片名詞
+  expect_contains "$T/job2.json" "熱詞：林小美、剪輯、"             # 使用者詞彙優先，再加上投影片名詞
   expect_contains "$T/job2.json" "AI 校正完成"
   ! grep -q '"glossary.txt"' <(jq_ '[o["name"] for o in d["outputs"]]' < "$T/job2.json") || fail_with "詞彙表出現在輸出清單"
   # 金鑰：存在本機、畫面只看到遮罩
@@ -488,11 +499,40 @@ t_pipeline_sfx() { # 換頁在 2、5、7.5、10 秒；剪掉 0～1 秒的靜音�
 }
 
 # ── subtitles：Whisper 字幕（假模型） ──
+t_split_text() { # 字幕斷行：不切英文字、數字，標點不在行首，行數最少，每行不超過 18 個中文字寬
+  .venv/bin/python - <<'PY'
+import sys
+sys.path.insert(0, "scripts")
+from transcribe import split_text, width
+cases = {
+    "今天沒有下課，剛好提早10分鐘，後面開放大家提問": None,
+    "所以你要習慣paperwork，才能勝任這個行業。": None,
+    "還有一個，大家以為Google只是讓你拿來找餐廳，沒有喔": None,
+    "但你能不能自由實施？FTO就是freedom to operate，": 2,
+    "戴姆勒是Mercedes-Benz的母公司，大家都知道的車廠": None,
+    "他的商標24號開幕，26號就被人家搶註走了": None,
+}
+bad = []
+for text, want in cases.items():
+    lines = split_text(text, 18)
+    joined = "".join(lines)
+    words = [w for w in __import__("re").findall(r"[A-Za-z0-9.%'-]+", text)]
+    if any(width(l) > 18 for l in lines): bad.append(f"太寬：{lines}")
+    if any(l[:1] in "，。、？！：；" for l in lines): bad.append(f"標點在行首：{lines}")
+    if any(w not in l for w in words for l in [joined]) or any(
+            any(l.endswith(w[:k]) and n.startswith(w[k:]) for w in words for k in range(1, len(w)))
+            for l, n in zip(lines, lines[1:])):
+        bad.append(f"切到英文字或數字：{lines}")
+    if want and len(lines) != want: bad.append(f"應該 {want} 行：{lines}")
+    if len(lines) > 2: bad.append(f"超過兩行：{lines}")
+print("\n".join(bad)); sys.exit(1 if bad else 0)
+PY
+}
 t_transcribe() {
   .venv/bin/python scripts/transcribe.py "$T/a.mp4" --out "$T/t.srt" --max-chars 18
   expect_contains "$T/t.srt" "00:00:00,500 --> 00:00:02,500"
   expect_contains "$T/t.srt" "歡迎收看今天的節目"            # 簡體已轉繁體
-  expect_contains "$T/t.srt" "軟體"                         # 台灣用語（软件 → 軟體）
+  expect_contains "$T/t.srt" "軟件"                         # 只轉字形、不改詞（s2tw；s2twp 會把文件改成檔案）
   expect_eq "$(grep -c -- '-->' "$T/t.srt")" 2 "空白段落應被略過"
   python3 -c 'import sys;sys.exit(any(len(l.rstrip("\n"))>18 and "-->" not in l for l in open(sys.argv[1],encoding="utf-8")))' "$T/t.srt" \
     || fail_with "有超過 18 字的行"
@@ -522,10 +562,11 @@ k = json.load(open(sys.argv[1], encoding="utf-8"))
 t, m = k["transcribe"], k["model"]
 assert m["args"][0] == "large-v3-turbo", m
 assert t["beam_size"] == 8 and t["best_of"] == 8, t
-hw = t["hotwords"]
-assert hw.startswith("林小美 HyperFrames"), hw          # 使用者的詞彙優先
-assert "Whisper" in hw and "YouTube" in hw, hw        # 投影片上的名詞
-assert "林小美" in t["initial_prompt"] and "繁體" in t["initial_prompt"], t
+hw, pr = t["hotwords"], t["initial_prompt"]
+assert hw.startswith("林小美"), hw                      # 使用者的詞彙優先；熱詞只放短詞
+assert "HyperFrames" not in hw, hw                     # 長詞只放提示詞（避免被整串塞進字幕）
+assert pr.startswith("以下是繁體中文的句子。用語：林小美、HyperFrames、"), pr
+assert "Whisper" in pr and "語音辨識" in pr, pr        # 投影片上的名詞
 PY
   # 重複套用不會越換越長
   printf 'Hyper => HyperFrames\n' > "$T/g2.txt"
@@ -696,6 +737,98 @@ t_pipeline_srt() {
   expect_near "$(dur "$T/pipe2/final.mp4")" 6.4 0.3
 }
 
+# ── sync：外部錄音對齊、關鍵句換頁、沿用剪輯時間軸 ──
+make_rec() { # 60 秒「說話」：gray60.mp4（攝影機）與 rec.wav（晚 7.3 秒開始、時鐘快 0.05%）
+  [ -s "$T/rec.wav" ] && return 0
+  .venv/bin/python tests/make_speech.py "$T/cam.wav" "$T/rec.wav" --delay 7.3 --len 60 --rate 1.0005
+  ffmpeg -v error -y -f lavfi -i color=c=0x808080:s=320x180:r=30:d=60 -i "$T/cam.wav" -shortest \
+    -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac "$T/gray60.mp4"
+}
+t_audio_sync() {
+  make_rec
+  .venv/bin/python scripts/audio_sync.py "$T/gray60.mp4" "$T/rec.wav" -o "$T/sync.json" --win 10 2>"$T/sync.log" \
+    || { cat "$T/sync.log"; return 1; }
+  read -r off rate start <<< "$(python3 -c "import json;s=json.load(open('$T/sync.json'));print(s['offset'],s['rate'],s['start'])")"
+  expect_near "$off" -7.304 0.03 "錄音晚 7.3 秒開始"
+  expect_near "$rate" 1.0005 0.0003 "時鐘漂移"
+  expect_near "$start" 7.3 0.05 "錄音涵蓋的開始時間"
+  # 錄音時間的字幕 → 影片時間：錄音第 2 秒 ≈ 影片 7.3 + 2/1.0005 秒；錄音結尾多出來的那句在影片外面
+  printf '1\n00:00:02,000 --> 00:00:04,000\n第一句\n\n2\n00:00:55,000 --> 00:00:57,000\n影片外面\n' > "$T/rec.srt"
+  .venv/bin/python scripts/audio_sync.py --sync "$T/sync.json" --shift-srt "$T/rec.srt" -o "$T/rec_v.srt" 2>/dev/null
+  expect_contains "$T/rec_v.srt" "00:00:09,[23]"
+  if grep -q "影片外面" "$T/rec_v.srt"; then fail_with "影片範圍外的字幕應該略過"; fi
+  # 截出片段聽寫：--audio-start 把片段時間加回去
+  .venv/bin/python scripts/audio_sync.py --sync "$T/sync.json" --audio-start 1 --shift-srt "$T/rec.srt" -o "$T/rec_v2.srt" 2>/dev/null
+  expect_contains "$T/rec_v2.srt" "00:00:10,[23]"
+}
+t_audio_sync_mismatch() { # 不同場的錄音：要停下來說明，不能給錯的結果
+  make_rec
+  .venv/bin/python tests/make_speech.py "$T/other_cam.wav" "$T/other.wav" --len 40 --seed 99   # 另一場的講話
+  if .venv/bin/python scripts/audio_sync.py "$T/gray60.mp4" "$T/other.wav" -o "$T/bad.json" --win 10 2>"$T/bad.log"; then
+    fail_with "對不上的錄音應該失敗"
+  fi
+  expect_contains "$T/bad.log" "錯誤"
+}
+t_slide_anchor() {
+  printf '1\n00:00:01,000 --> 00:00:03,000\n大家好，今天講專利\n\n2\n00:00:04,000 --> 00:00:06,000\n那我們先看商標\n\n3\n00:00:07,000 --> 00:00:08,000\n最後是專利\n\n4\n00:00:08,500 --> 00:00:09,500\n檢索的部分\n' > "$T/anchor.srt"
+  printf '# 測試\n1\n2   先看商標\n-   專利檢索   # 跨兩句字幕\n3   最後是專利 # 跟上一頁同一句：延後 1 秒\n' > "$T/anchors.txt"
+  .venv/bin/python scripts/slide_anchor.py "$T/anchor.srt" "$T/anchors.txt" -o "$T/anchor-times.txt"
+  expect_cues "$T/anchor-times.txt" "1@0.0 2@4.0 -@7.0 3@8.0"
+  grep -qE '^0:07\.0 +- ' "$T/anchor-times.txt" || fail_with "講者全螢幕（-）應該在 0:07.0"
+  .venv/bin/python scripts/slides.py "$T/gray.mp4" "$T/slides.pdf" "$T/anchor-times.txt" -o "$T/anchor.mp4" >/dev/null 2>&1 \
+    || fail_with "時間表 slides.py 讀不了"
+  printf '1\n2   沒有說過的話\n' > "$T/anchors-bad.txt"
+  if .venv/bin/python scripts/slide_anchor.py "$T/anchor.srt" "$T/anchors-bad.txt" -o "$T/x.txt" 2>"$T/anchor.err"; then
+    fail_with "找不到關鍵句應該失敗"
+  fi
+  expect_contains "$T/anchor.err" "第 2 頁"
+}
+t_apply_cut() { # 9 秒 270 格：剪掉第 60～89 格（2～3 秒）→ 8 秒、240 格；聲音跟著剪或沿用舊版
+  printf '{"version":"1","source":"x","timebase":"30/1","chunks":[[0,60,1.0],[60,90,99999.0],[90,270,1.0]]}' > "$T/cut9.json"
+  .venv/bin/python scripts/apply_cut.py "$T/a.mp4" "$T/cut9.json" -o "$T/cut9.mp4" 2>/dev/null
+  expect_near "$(dur "$T/cut9.mp4")" 8 0.1
+  expect_eq "$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 "$T/cut9.mp4")" 240
+  # 剪完第 2 秒＝原本第 3 秒：440Hz 段（0～3 秒）在剪完的 0～2 秒；靜音段（3～6 秒）從第 2 秒開始
+  expect_near "$(rms "$T/cut9.mp4" 0.5 1)" "$(rms "$T/a.mp4" 0.5 1)" 1 "剪完 0.5 秒＝原本 0.5 秒的聲音"
+  awk -v r="$(rms "$T/cut9.mp4" 2.3 0.5)" 'BEGIN{exit !(r == "-inf" || r + 0 < -50)}' || fail_with "剪完 2.3 秒應該是靜音"   # 完全靜音是 -inf（awk 不當成數字）
+  ffmpeg -v error -y -i "$T/cut9.mp4" -map 0:a -c copy "$T/cut9a.m4a"
+  .venv/bin/python scripts/apply_cut.py "$T/a.mp4" "$T/cut9.json" -o "$T/cut9b.mp4" --audio-from "$T/cut9.mp4" 2>/dev/null
+  expect_near "$(dur "$T/cut9b.mp4")" 8 0.1
+  printf '{"version":"1","source":"x","timebase":"30/1","chunks":[[0,60,1.0],[60,90,4.0],[90,270,1.0]]}' > "$T/cut9s.json"
+  if .venv/bin/python scripts/apply_cut.py "$T/a.mp4" "$T/cut9s.json" -o "$T/x.mp4" 2>/dev/null; then
+    fail_with "有加速片段的時間軸應該拒絕"
+  fi
+}
+t_pipeline_cut_map() { # 改了換頁時間重做：沿用上次的剪輯時間軸，長度、字幕時間都不變
+  scripts/pipeline.sh "$T/a.mp4" -o "$T/pcm1" --no-deliver --no-subs 2>/dev/null
+  scripts/pipeline.sh "$T/a.mp4" -o "$T/pcm2" --cut-map "$T/pcm1/work/cut.json" --no-deliver --no-subs 2>"$T/pcm.log"
+  [ -s "$T/pcm2/final.mp4" ] || { tail -15 "$T/pcm.log" >&2; return 1; }
+  expect_contains "$T/pcm.log" "沿用剪輯時間軸"
+  if grep -q "Auto-Editor）" "$T/pcm.log"; then fail_with "有 --cut-map 不應該重新判斷靜音"; fi
+  expect_near "$(dur "$T/pcm2/final.mp4")" "$(dur "$T/pcm1/final.mp4")" 0.05 "跟上次剪的一樣長"
+}
+t_pipeline_audio() { # --audio：對齊、聽寫錄音、換算成影片時間、切好給 AI 校正；重跑不覆蓋已寫的校正
+  make_rec
+  printf '[[0.5,3,"大家好今天講專利"],[4,7,"第二句話"],[30,33,"錄音裡的一句"]]' > "$T/rec-seg.json"
+  FAKE_WHISPER_SEGMENTS="$T/rec-seg.json" \
+    scripts/pipeline.sh "$T/gray60.mp4" -o "$T/pau" --model small --audio "$T/rec.wav" --no-cut --no-subs --no-deliver 2>"$T/pau.log" \
+    || { tail -20 "$T/pau.log"; return 1; }
+  expect_contains "$T/pau.log" "外部錄音：對齊與聽寫"
+  expect_file "$T/pau/work/audio_sync.json"
+  expect_file "$T/pau/rec_small.srt"
+  # 錄音片段從錄音 0 秒（不足 1 秒就從 0）開始：錄音第 30 秒 ≈ 影片 37.3 秒
+  expect_contains "$T/pau/rec_small.srt" "00:00:37,2"
+  expect_file "$T/pau/fuse/chunk_01.txt"
+  expect_contains "$T/pau/fuse/chunk_01.txt" "參考"
+  expect_contains "$T/pau.log" "fuse_apply.py"
+  echo "1 改過的第一句" > "$T/pau/fuse/fix_01.txt"
+  FAKE_WHISPER_SEGMENTS="$T/rec-seg.json" \
+    scripts/pipeline.sh "$T/gray60.mp4" -o "$T/pau" --model small --audio "$T/rec.wav" --no-cut --no-subs --no-deliver 2>"$T/pau2.log"
+  expect_contains "$T/pau2.log" "沿用對齊結果"
+  expect_contains "$T/pau2.log" "已有校正結果"
+  expect_file "$T/pau/fuse/fix_01.txt"
+}
+
 # ── 本機 AI（標題與章節），用假的 Ollama ──
 mock_ollama() { # 模式 → 設定 OLLAMA_HOST、OLLAMA_PID、OLLAMA_LOG
   local port=$(( 20000 + RANDOM % 20000 ))
@@ -836,7 +969,7 @@ t_ai_fix() { # AI 校正字幕：只採用小改、亂改寫的保留原句、�
 }
 
 # ── 執行 ──
-groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline security ai web)
+groups=("$@"); [ ${#groups[@]} -gt 0 ] || groups=(basic denoise slides subtitles silence motion ff clip pipeline sync security ai web)
 for g in "${groups[@]}"; do
   echo; echo "[$g]"
   case "$g" in
@@ -848,8 +981,8 @@ for g in "${groups[@]}"; do
             run "slides.py 時間表錯誤檢查" t_slides_errors
             run "slide_sync.py 自動判斷換頁" t_slide_sync; run "slide_sync.py 用字幕、關鍵字少" t_slide_sync_srt
             run "speaker_track.py 框一次講者、自動追蹤、子母畫面只顯示講者" t_speaker_track ;;
-    subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "transcribe.py 詞彙表、精細度、投影片名詞" t_transcribe_glossary
-               run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
+    subtitles) run "transcribe.py 產生 SRT、轉繁體、換行" t_transcribe; run "字幕斷行：不切英文字、數字" t_split_text
+               run "transcribe.py 詞彙表、精細度、投影片名詞" t_transcribe_glossary; run "auto-subtitle.sh 聽寫並燒錄" t_auto_subtitle ;;
     silence) run "cut-silence.sh 剪靜音" t_cut_silence; run "cut-silence.sh 靜音加速" t_cut_silence_speed
              run "cut-silence.sh 匯出 Premiere" t_cut_silence_export ;;
     motion) run "HyperFrames lint" t_motion_lint; run "motion.sh 片頭" t_motion_intro
@@ -861,6 +994,10 @@ for g in "${groups[@]}"; do
               run "srt_remap.py 字幕時間換算" t_srt_remap; run "pipeline.sh 校對講稿後改剪輯" t_pipeline_transcript
               run "pipeline.sh 超過平台長度上限" t_pipeline_platform_limit
               run "pipeline.sh 拼接影片的聲音時間軸對齊" t_pipeline_audio_drift ;;
+    sync) run "audio_sync.py 外部錄音對齊（時間差、漂移、字幕換算）" t_audio_sync
+          run "audio_sync.py 不同場的錄音要停下來" t_audio_sync_mismatch
+          run "slide_anchor.py 依關鍵句換頁" t_slide_anchor; run "apply_cut.py 沿用剪輯時間軸" t_apply_cut
+          run "pipeline.sh --cut-map 沿用剪輯" t_pipeline_cut_map; run "pipeline.sh --audio 外部錄音" t_pipeline_audio ;;
     security) run "scan.sh 掃毒、快取、分段掃描、擋下有毒的輸入" t_scan; run "sfx.py 音效驗證（授權、路徑、炸彈、病毒、偽裝）" t_sfx_verify
               run "sfx.py Freesound 只收 CC0、金鑰不外送" t_sfx_freesound_mock; run "金鑰只存本機、不進版控" t_secrets
               run "本機 PostgreSQL（不開網路連接埠）" t_db; run "pipeline.sh 換頁音效" t_pipeline_sfx ;;

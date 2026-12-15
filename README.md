@@ -120,6 +120,10 @@ edit-video/
 │   ├── denoise.sh      # 去除聲音雜音
 │   ├── slides.py       # PDF 簡報＋講者子母畫面
 │   ├── slide_sync.py   # 自動判斷換頁時間
+│   ├── slide_anchor.py # 依講者說的關鍵句產生換頁時間
+│   ├── audio_sync.py   # 外部錄音對齊影片（時間差、漂移、字幕換算）
+│   ├── fuse_prep.py / fuse_apply.py # 切成小份給 AI 對照校正字幕、寫回講稿
+│   ├── apply_cut.py    # 套用之前的剪輯時間軸
 │   ├── speaker_track.py # 講者框選後自動追蹤（子母畫面裁切）
 │   ├── srt_remap.py    # 字幕時間換算（原始影片 → 剪掉靜音後）
 │   ├── web.sh          # 開啟網頁介面
@@ -141,6 +145,7 @@ edit-video/
 ├── tests/
 │   ├── run.sh          # 端對端測試
 │   ├── make_pdf.py     # 產生測試用 PDF
+│   ├── make_speech.py  # 產生測試用「說話」聲音（攝影機＋晚開始的錄音）
 │   ├── fixtures/       # 測試用中文簡報、講稿
 │   └── mock/           # 測試用的假 Whisper、假 Ollama
 ├── .github/workflows/test.yml   # GitHub Actions 自動測試
@@ -210,8 +215,9 @@ scripts/pipeline.sh input/talk.mp4 --denoise \
 | 開始前 | ClamAV | 掃描影片、簡報、音效；有病毒就停止（掃過沒改的檔案不重掃） |
 | 1. 去除雜音 | ffmpeg-skill | 有給 `--denoise` 才做；可指定 `light`／`medium`（預設）／`strong` |
 | 2. 聽寫 | Whisper | 要字幕或自動換頁時執行，**只聽一次**、用原始影片的時間；`--model`、`--language` 調整，`--transcript` 沿用校對過的講稿 |
-| 3. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 才做；換頁時間自動判斷（存成 `slide-times.txt`），或用 `--slide-times` 指定；`--pip-pos`、`--pip-size` 調整講者畫面 |
-| 4. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整；同時記下剪輯時間軸 `work/cut.json` |
+| 2b. 外部錄音 | audio_sync＋Whisper | 有給 `--audio` 才做：對齊手機／錄音筆的錄音，用 `--audio-models` 聽寫，切成小份給 AI 對照校正字幕（見 [外部錄音與字幕校正](docs/外部錄音與字幕校正.md)） |
+| 3. 簡報子母畫面 | FFmpeg＋poppler | 有給 `--slides` 才做；換頁時間自動判斷（存成 `slide-times.txt`），或用 `--slide-times` 指定、用 `--slide-anchors` 依講者說的關鍵句換頁；`--pip-pos`、`--pip-size` 調整講者畫面 |
+| 4. 剪掉靜音 | Auto-Editor | 預設執行；`--no-cut` 關閉，`--threshold`、`--margin` 調整；同時記下剪輯時間軸 `work/cut.json`；`--cut-map` 沿用上次的時間軸（只改畫面重做時，長度與字幕時間都不變） |
 | 5. 字幕 | srt_remap＋FFmpeg | 預設執行；把講稿換算成剪輯後的時間再燒進影片；`--no-subs` 關閉 |
 | 6. 人名條與音效 | HyperFrames＋FFmpeg | 有給 `--name` 才加人名條（`--role`、`--name-at`）；`--sfx-slide` 每次換頁播放音效 |
 | 7. 片頭／片尾 | HyperFrames | 有給 `--title` 才加片頭（`--sfx-intro` 加片頭音效）；`--end-card` 加片尾（`--headline`、`--cta` 改文字） |
@@ -239,6 +245,10 @@ output/talk/
 - **硬碟**：`work/` 會保留降噪、簡報、剪靜音後的影片，約原始檔的 3～4 倍；確認成品後可以刪除。
 - **平台長度上限**：Shorts 3 分鐘、Reels 90 秒、TikTok 與 LinkedIn 10 分鐘、X 140 秒、Facebook 4 小時、YouTube 12 小時。超過的會略過並提醒，請先用 `scripts/trim.sh` 剪出精華再輸出。
 - **預覽**：網頁介面會另外做一個 540p 的預覽小檔（`work/proxy.mp4`），拖動長影片、手機 HEVC 影片才會順。
+
+#### 有另外的錄音、要校正字幕或換頁不準
+
+講桌上的手機、錄音筆通常比攝影機清楚。用 `--audio` 把它對齊影片、聽寫後交給 AI 對照校正字幕；自動換頁不準時寫一份關鍵句檔，用 `--slide-anchors` 讓每一頁從講者說到那句話時開始。完整步驟見 **[docs/外部錄音與字幕校正.md](docs/外部錄音與字幕校正.md)**。
 
 完整選項：`scripts/pipeline.sh --help`。以下是每個步驟的個別腳本。
 
@@ -518,9 +528,9 @@ python3 scripts/transcribe.py input/a.mp4
 
 | 選項 | 說明 | 預設 |
 | --- | --- | --- |
-| `--model` | `tiny` / `base` / `small` / `medium` / `large-v3-turbo` / `large-v3`，越大越準但越慢；也可給 Hugging Face 上的 CTranslate2 模型名稱或本機資料夾 | `large-v3-turbo` |
+| `--model` | `tiny` / `base` / `small` / `medium` / `large-v3-turbo` / `large-v3`，越大越準但越慢；`breeze`、`breeze-taigi`（本機轉換好的聯發科 Breeze-ASR）；也可給 CTranslate2 模型資料夾 | `large-v3-turbo` |
 | `--beam-size` | 辨識精細度：`1` 最快、`5` 標準、`8` 較不易選錯字但較慢 | `5` |
-| `--glossary` | 詞彙表檔：專有名詞與「錯 => 對」取代規則（見下方） | 無 |
+| `--glossary` | 詞彙表檔：專有名詞（一行一個，或用空白、頓號分隔）與「錯 => 對」取代規則（見下方） | 無 |
 | `--slides` | 簡報 PDF：投影片上的英文名稱、標題當聽寫提示與 AI 校正參考 | 無 |
 | `--ai-fix` | 聽寫完用本機 AI（Ollama）校正同音錯字；沒有 Ollama 會略過 | 不校正 |
 | `--ai-model` | AI 校正用的 Ollama 模型 | 自動挑選 |
@@ -540,23 +550,24 @@ scripts/auto-subtitle.sh input/a.mp4 small    # 電腦比較慢時改用 small�
 GLOSSARY=詞彙表.txt scripts/auto-subtitle.sh input/a.mp4   # 加上詞彙表
 ```
 
-第一次使用某個模型時會從 Hugging Face 自動下載（large-v3-turbo 約 1.6 GB、small 約 500 MB）。Whisper 的中文輸出常是簡體，腳本會用 OpenCC 自動轉成台灣繁體用語，中文裡的半形標點也會改成全形；過長的字幕會平均切成兩三行，句尾標點不會單獨落到下一行。
+第一次使用某個模型時會從 Hugging Face 自動下載（large-v3-turbo 約 1.6 GB、small 約 500 MB）。Whisper 的中文輸出常是簡體，腳本會用 OpenCC 自動轉成台灣繁體用字（只轉字形、不改詞，避免「文件」變成「檔案」），中文裡的半形標點也會改成全形；過長的字幕會平均切成兩三行，句尾標點不會單獨落到下一行。
 
 `auto` 會先試 faster-whisper，載入失敗（沒安裝，或被 Windows 封鎖）就改用 ffmpeg 內建的 whisper。ffmpeg 引擎的模型（`ggml-<名稱>.bin`）與靜音偵測模型會下載到 `models/`，`--model` 也可以直接給 `.bin` 檔路徑；另外支援 `large-v3-turbo`。
 
 ### 減少錯字
 
-字幕依序經過這幾步，每一步都可以單獨開關（細節見 `scripts/subtitle_fix.py`）：
+字幕依序經過這幾步（細節見 `scripts/subtitle_fix.py`）：
 
 | 步驟 | 做法 | 對錯字的幫助 |
 |---|---|---|
 | 1. 聽寫 | 預設 `large-v3-turbo`（舊版預設 `small` 的中文錯字明顯較多）；`--beam-size` 調精細度 | 最大 |
-| 2. 提示詞 | 詞彙表與投影片上的名詞當提示，**每 30 秒區段都帶著**（不只開頭） | 人名、術語 |
-| 3. 繁體轉換 | OpenCC 轉台灣繁體與用語 | — |
+| 2. 提示詞 | 詞彙表與投影片上的名詞放進提示詞；6 個字以內的短詞也當熱詞，**每一段都帶著**（長詞當熱詞容易被整串塞進字幕） | 人名、術語 |
+| 3. 繁體轉換 | OpenCC 只轉字形（Breeze 本來就輸出繁體，不轉） | — |
 | 4. 詞彙表取代 | 「錯 => 對」規則直接取代；重複套用結果不變 | 固定會聽錯的詞 |
-| 5. AI 校正（選用） | 本機 Ollama 參考詞彙表與投影片，只修同音字、專有名詞、標點；改太多（改寫、刪句）的一律保留原句 | 同音錯字 |
+| 5. 略過幻覺 | 整段只是名詞清單（熱詞幻覺）的不當成字幕 | — |
+| 6. AI 校正（選用） | 本機 Ollama 參考詞彙表與投影片，只修同音字、專有名詞、標點；改太多（改寫、刪句）的一律保留原句 | 同音錯字 |
 
-詞彙表是純文字檔，一行一個：
+詞彙表是純文字檔，一行一個（也可以用空白、頓號分隔）：
 
 ```
 林小美                       # 專有名詞：聽寫提示、AI 校正參考
@@ -630,14 +641,14 @@ npx skills add MakeMyClip/editor
 
 ```bash
 tests/run.sh                    # 全部測試（約 3 分鐘）
-tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline security ai web
+tests/run.sh basic subtitles    # 只跑指定群組：basic denoise slides subtitles silence motion ff clip pipeline sync security ai web
 ```
 
 測試會用 ffmpeg 產生測試影片，實際執行每支腳本並檢查輸出的長度、解析度、字幕內容、平台規格等。字幕測試用 `tests/mock/` 的假 Whisper，不會下載模型。掃毒測試用 `tests/fixtures/eicar.*` 的 EICAR 測試病毒碼（業界標準的無害測試字串），不需要下載病毒碼；ai 群組用 `tests/mock/ollama_server.py` 假的 Ollama（含惡意回答、壞掉的 JSON、沒有模型）；security 群組還會測試壓縮檔路徑穿越、壓縮炸彈、偽裝成音效的影片、金鑰外送與雲端資料庫位址。執行前請先跑過 `scripts/setup.sh`。
 
 每次推送到 `main` 或開 Pull Request 時，GitHub Actions 會自動：
 
-- **語法檢查**：`bash -n`、ShellCheck、Python 編譯檢查
+- **語法檢查**：`bash -n`、ShellCheck、Python 編譯檢查；`tests/check_system_python.py` 確認用系統 `python3` 執行的程式碼只用內建模組（numpy 等第三方套件只裝在 `.venv`，要用 `.venv/bin/python`）
 - **Ubuntu**：執行 `scripts/setup.sh` 後跑全部測試
 - **macOS**：執行 `scripts/setup.sh` 後跑 basic、denoise、slides、subtitles、silence、ff 測試，確認 Homebrew 安裝流程正常
 

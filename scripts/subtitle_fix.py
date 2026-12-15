@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """字幕校正：減少 Whisper 聽寫的錯字。transcribe.py 會在聽寫完依序執行：
 
-  1. 繁體轉換       OpenCC s2twp（簡體 → 台灣繁體與用語）
+  1. 繁體轉換       OpenCC s2tw（只轉字形、不改詞）
   2. 詞彙表取代     使用者的「錯 => 對」規則，例如「海波費姆 => HyperFrames」
   3. AI 校正（選用）本機 Ollama 參考詞彙表與投影片文字，只修正同音錯字、專有名詞與標點；
                     改太多（像是改寫、刪句）的結果一律不採用，保留原句
   4. 再做一次詞彙表取代（AI 有時會把正確的專有名詞改回去）
 
 詞彙表（--glossary）是純文字檔，一行一個：
-    HyperFrames                 # 專有名詞：聽寫時當提示，AI 校正時當參考
+    HyperFrames 林小美          # 專有名詞（也可用空白、頓號分隔）：聽寫時當提示，AI 校正時當參考
     海波費姆 => HyperFrames      # 常聽錯的寫法：直接取代（也可以寫 ->、→）
 「#」之後是註解。
 
@@ -30,10 +30,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 ARROW = re.compile(r"\s*(?:=>|->|→)\s*")
-LATIN_TERM = re.compile(r"[A-Za-z][A-Za-z0-9+#.\-]{1,30}")
-CJK_RUN = re.compile(r"[㐀-鿿豈-﫿]{2,8}")
 AI_BATCH = 30                 # 每次送給 AI 的字幕句數
-MAX_HOTWORDS = 120            # 聽寫提示字數上限（Whisper 的提示最多約 220 個 token）
 
 
 # ── 詞彙表 ──
@@ -59,7 +56,7 @@ class Glossary:
                             g.rules.append((w, right))
                     g.add_term(right)
             else:
-                for t in re.split(r"[,，、]", line):
+                for t in re.split(r"[\s、，,;；]+", line):
                     g.add_term(t.strip())
         g.rules.sort(key=lambda r: -len(r[0]))    # 長的先取代，避免短規則先吃掉一部分
         return g
@@ -99,16 +96,6 @@ class Glossary:
             self._re = re.compile("|".join(map(re.escape, keys)))
         return self._re.sub(lambda m: self._table[m.group(0)], text)
 
-    def hotwords(self, limit: int = MAX_HOTWORDS) -> str:
-        """給 Whisper 的提示詞（使用者的詞彙優先，超過上限就截掉）。"""
-        out, n = [], 0
-        for t in self.terms:
-            if n + len(t) + 1 > limit:
-                break
-            out.append(t)
-            n += len(t) + 1
-        return " ".join(out)
-
 
 # ── 投影片文字 ──
 def pdf_text(pdf, limit_pages: int = 300) -> str:
@@ -120,26 +107,6 @@ def pdf_text(pdf, limit_pages: int = 300) -> str:
         return r.stdout
     except (OSError, subprocess.TimeoutExpired):
         return ""
-
-
-def slide_terms(text: str, limit: int = 40) -> list[str]:
-    """從投影片文字挑出可能的專有名詞：英文名稱／縮寫、短行（標題）裡的中文詞。"""
-    count: dict[str, int] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        for m in LATIN_TERM.finditer(line):
-            w = m.group(0).rstrip(".-")
-            if len(w) >= 2 and (any(c.isupper() for c in w[1:]) or w.isupper() or any(c.isdigit() for c in w)
-                                or w[0].isupper() and len(w) >= 4):
-                count[w] = count.get(w, 0) + 2
-        if len(line) <= 24:   # 標題、條列項目
-            for seg in re.split(r"[\s，。、！？；：,.!?;:（）()「」『』【】\[\]/|]+", line):
-                if CJK_RUN.fullmatch(seg or ""):
-                    count[seg] = count.get(seg, 0) + 1
-    ranked = sorted(count.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))
-    return [w for w, _ in ranked[:limit]]
 
 
 # ── AI 校正 ──
@@ -267,7 +234,8 @@ def main() -> int:
     texts = [re.sub(r"(?<=[^\x00-\x7f]) (?=[^\x00-\x7f])", "", t) for _, _, t in cues]   # 原本的換行接回來
     g = Glossary.load(a.glossary)
     text = pdf_text(a.slides)
-    g.merge(Glossary(slide_terms(text)))
+    if a.slides:
+        g.merge(Glossary(transcribe.slide_terms(a.slides)))
     texts = [g.apply(t) for t in texts]
     if a.ai:
         texts, _ = ai_correct(texts, g, text, a.ai_model, a.language, log=lambda s: print(s, file=sys.stderr))

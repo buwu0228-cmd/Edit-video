@@ -44,6 +44,73 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// ── 整體進度：頂端進度、分頁標題、完成通知 ──
+function clock(ts) {
+  const d = new Date(ts * 1000), day = (x) => new Date(x).setHours(0, 0, 0, 0);
+  const hm = d.toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const n = Math.round((day(d) - day(Date.now())) / 864e5);
+  return n === 0 ? hm : n === 1 ? `明天 ${hm}` : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+function renderChip(job) {
+  const chip = $("#run-chip"), o = job && job.status === "running" && job.overall;
+  if (!o) { chip.classList.add("hidden"); document.title = "一鍵剪片"; return; }
+  const p = Math.round(o.frac * 100);
+  chip.href = `#/job/${encodeURIComponent(job.id)}`;
+  chip.innerHTML = `<span class="mini" aria-hidden="true"><span style="width:${p}%"></span></span><span class="num">${p}%</span><span>預計 ${clock(o.finish)} 完成</span>`;
+  chip.title = `${job.name}：${o.step ? `第 ${o.step}／${o.steps} 步` : "準備中"}，約剩 ${mins(o.eta)}（點一下看流程）`;
+  chip.classList.remove("hidden");
+  document.title = `${p}% · ${job.name} · 一鍵剪片`;
+}
+const lastStatus = {};
+function noteStatus(job) {   // 處理中 → 結束：提醒一次（分頁在背景時用系統通知）
+  const was = lastStatus[job.id];
+  lastStatus[job.id] = job.status;
+  if (was !== "running" || job.status === "running") return;
+  const ok = job.status === "done";
+  const msg = `「${job.name}」${ok ? "處理完成" : job.status === "canceled" ? "已停止" : "處理失敗"}`;
+  toast(msg, 6000);
+  if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+    const n = new Notification(msg, { body: ok ? "點這裡看成品" : job.error || "", tag: job.id });
+    n.onclick = () => { window.focus(); location.hash = `#/job/${encodeURIComponent(job.id)}`; };
+  }
+}
+function askNotify() {
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().then(() => $("#notify")?.remove()).catch(() => {});
+}
+async function watchJobs() {
+  try {
+    const jobs = await api("/api/jobs");
+    jobs.forEach(noteStatus);
+    renderChip(jobs.find((j) => j.status === "running"));
+  } catch { /* 伺服器暫時連不上：下一輪再試 */ }
+  setTimeout(watchJobs, 5000);
+}
+function overallCard(job) {
+  const o = job.overall;
+  if (job.status === "running" && o) {
+    const p = Math.round(o.frac * 100);
+    const perm = "Notification" in window ? Notification.permission : "denied";
+    return `<section class="card overall" id="overall" aria-label="整體進度">
+      <div class="row" style="justify-content:space-between;align-items:flex-end">
+        <div><div class="big num">${p}%</div>
+          <div class="muted">${o.step ? `第 ${o.step}／${o.steps} 步：${STEP_NAMES[(job.current || 1) - 1]}` : "準備中"}</div></div>
+        <div style="text-align:right"><div class="big num">${clock(o.finish)}</div>
+          <div class="muted">預計完成 · 約剩 ${mins(o.eta)}</div></div>
+      </div>
+      <div class="bar thick"><div style="width:${p}%"></div></div>
+      <div class="row" style="justify-content:space-between">
+        <span class="muted" style="font-size:13px">已經過 ${mins(Date.now() / 1000 - job.started)}。${o.learned ? "依這台電腦之前的處理速度估計" : "先用一般速度估計，做完會記下這台電腦的速度，下次更準"}；進行中的步驟會隨實際進度修正。</span>
+        ${perm === "default" ? '<button class="btn" id="notify">完成時通知我</button>'
+          : perm === "granted" ? '<span class="muted" style="font-size:13px">完成時會跳出通知，可以先去做別的事</span>' : ""}
+      </div>
+    </section>`;
+  }
+  if (job.status === "done" && job.started && job.ended) {
+    return `<div class="okline" id="overall">✓ 處理完成：${clock(job.ended)} 完成，共花 ${mins(job.ended - job.started)}</div>`;
+  }
+  return '<div id="overall" class="hidden"></div>';
+}
+
 // ── 導覽 ──
 let lastJob = localStorage.getItem("lastJob") || "";
 let stopPolling = () => {};
@@ -154,7 +221,8 @@ function homePage() {
 
 // 語音辨識：模型與精細度（與 scripts/transcribe.py 的 MODELS、BEAM 一致）
 const ASR_MODELS = [["tiny", "tiny（最快，錯字很多）"], ["base", "base（很快，錯字多）"], ["small", "small（快，中文常有錯字）"],
-  ["medium", "medium（較準、較慢）"], ["large-v3-turbo", "large-v3-turbo（建議：準又不會太慢）"], ["large-v3", "large-v3（最準、最慢，建議有顯示卡）"]];
+  ["medium", "medium（較準、較慢）"], ["large-v3-turbo", "large-v3-turbo（建議：準又不會太慢）"], ["large-v3", "large-v3（最準、最慢，建議有顯示卡）"],
+  ["breeze", "breeze（台灣華語、中英夾雜；要先依 README 轉換）"], ["breeze-taigi", "breeze-taigi（台語；要先依 README 轉換）"]];
 const ASR_BEAMS = [[1, "快速"], [5, "標準（建議）"], [8, "仔細（較慢，少選錯字）"]];
 const GLOSSARY_TIP = "一行一個專有名詞；常聽錯的寫「錯 => 對」，例如：海波費姆 => HyperFrames";
 const more = { sfx_slide: "", sfx_intro: "", sfx_vol: 0.5, denoise: "medium", threshold: "4", margin: "0.2", model: "large-v3-turbo", language: "zh", pip_pos: "tr",
@@ -279,6 +347,7 @@ async function uploadAll(list) {
 }
 async function startJob() {
   saveMore();
+  askNotify();
   const num = (s, d) => (isFinite(parseFloat(s)) ? parseFloat(s) : d);
   const on = home.on;
   const options = {
@@ -314,6 +383,8 @@ async function jobsPage() {
         <div class="row" style="justify-content:space-between"><b>${esc(j.name)}</b>
           <span class="badge ${j.status === "done" ? "done" : j.status === "running" ? "run" : j.status === "failed" ? "failed" : ""}">${{ done: "完成", running: "處理中", failed: "失敗", canceled: "已停止", new: "新" }[j.status] || j.status}</span></div>
         <div class="muted num">${new Date((j.created || 0) * 1000).toLocaleString("zh-TW")} · ${fmt(j.duration)}</div>
+        ${j.status === "running" && j.overall ? `<div class="bar"><div style="width:${Math.round(j.overall.frac * 100)}%"></div></div>
+          <div class="muted" style="font-size:13px">${Math.round(j.overall.frac * 100)}% · 預計 ${clock(j.overall.finish)} 完成（約剩 ${mins(j.overall.eta)}）</div>` : ""}
         ${j.confirms.length ? `<div class="warn" style="font-size:13px">${j.confirms.length} 處換頁待確認</div>` : ""}
         <div class="row"><a class="btn primary" href="#/job/${encodeURIComponent(j.id)}">打開</a>
           <button class="btn danger" data-del="${esc(j.id)}">刪除</button></div>
@@ -370,7 +441,7 @@ const STEP_TIP = [
 
 async function processPage(id, pick) {
   let job;
-  try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch (e) { app.innerHTML = `<section class="process"><div class="err">${esc(e.message)}</div><a href="#/">回首頁</a></section>`; return; }
+  try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch (e) { return jobMissing(id, e); }
   setNav("process", id);
   let sel = pick ?? (job.status === "running" ? (job.current || 1) - 1 : job.confirms.length ? 1 : 6);
   let sig = "";
@@ -379,7 +450,8 @@ async function processPage(id, pick) {
   stopPolling = () => { alive = false; };
 
   const render = () => {
-    $("#top-status").textContent = `${job.name} · ${{ running: `第 ${job.current || 1} 步進行中`, done: "完成", failed: "失敗", canceled: "已停止", new: "準備中" }[job.status] || ""}`;
+    $("#top-status").textContent = job.status === "running" ? job.name   // 進度看右邊的進度條
+      : `${job.name} · ${{ done: "完成", failed: "失敗", canceled: "已停止", new: "準備中" }[job.status] || ""}`;
     const steps = job.steps || Array(8).fill("todo");
     const running = job.status === "running";
     const final = job.outputs.find((o) => o.name === "final.mp4");
@@ -394,6 +466,7 @@ async function processPage(id, pick) {
           <a class="btn primary" href="#/job/${encodeURIComponent(job.id)}/edit">進階編輯</a>
         </div>
       </div>
+      ${overallCard(job)}
       ${(job.warnings || []).length ? `<div class="warn">${job.warnings.map(esc).join("<br>")}</div>` : ""}
       ${job.free_bytes < Math.max(10e9, job.work_bytes) && job.status === "running" ? `<div class="warn">硬碟只剩 ${size(job.free_bytes)}，長影片的中間檔可能放不下。</div>` : ""}
       ${job.status === "failed" || job.status === "canceled" ? `<div class="err"><b>${job.status === "canceled" ? "已停止" : "處理失敗"}</b>：${esc(job.error)}　<span class="muted">（詳細紀錄在下方）</span></div>` : ""}
@@ -439,6 +512,7 @@ async function processPage(id, pick) {
       </div>
     </section>`;
     $("#log").textContent = (job.log || []).join("\n");
+    bindNotify();
     $("#logbox").addEventListener("toggle", (e) => { logOpen = e.target.open; });
     $$("[data-step]").forEach((b) => b.addEventListener("click", () => { sel = pick = +b.dataset.step; render(); }));
     $("#cancel")?.addEventListener("click", async () => { try { await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" }); } catch (e) { toast(e.message); } });
@@ -462,13 +536,16 @@ async function processPage(id, pick) {
     if (!alive) return;
     try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch { continue; }
     const s = sigOf(job);
+    noteStatus(job);
+    if (job.status === "running") renderChip(job);
     if (s !== sig) {
       if (job.status === "running" && pick == null) sel = (job.current || 1) - 1;
       const was = JSON.parse(sig);
       sig = s; render();
-      if (job.status === "done" && was[0] === "running") toast("處理完成！");
-      else if (was[6] === "running" && job.meta) toast(job.meta.status === "done" ? "標題與章節已產生" : "標題與章節沒有產生，詳見卡片");
+      if (was[6] === "running" && job.meta) toast(job.meta.status === "done" ? "標題與章節已產生" : "標題與章節沒有產生，詳見卡片");
     } else {
+      const ov = $("#overall");   // 剩餘時間每次都更新，不用重畫整頁
+      if (ov) { ov.outerHTML = overallCard(job); bindNotify(); }
       const log = $("#log");
       if (log) { const bottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 8; log.textContent = (job.log || []).join("\n"); if (bottom) log.scrollTop = log.scrollHeight; }
     }
@@ -476,9 +553,11 @@ async function processPage(id, pick) {
   polling = false;
   };
   sig = sigOf(job);
+  noteStatus(job);
   render();
   poll();
 }
+function bindNotify() { $("#notify")?.addEventListener("click", askNotify); }
 
 // ── 標題與章節（本機 AI）──
 const META_SOURCE = { ollama: "本機 AI", slides: "簡報換頁", none: "—" };
@@ -529,6 +608,7 @@ function bindMeta(job, refresh) {
   $$("[data-copy-title]").forEach((b) => b.addEventListener("click", () => copyText(job.metadata.titles[+b.dataset.copyTitle])));
 }
 async function rerun(id, from, options, retranscribe) {
+  askNotify();
   try {
     await api(`/api/jobs/${encodeURIComponent(id)}/rerun`, { method: "POST", body: { from, options, retranscribe: !!retranscribe } });
     if (location.hash === `#/job/${id}`) route(); else location.hash = `#/job/${id}`;
@@ -536,10 +616,25 @@ async function rerun(id, from, options, retranscribe) {
   } catch (e) { toast(e.message, 4000); }
 }
 
+// 打不開專案：已刪除（或網址失效）就說清楚，並忘掉「上次的專案」，上方的步驟才不會一直連到它
+function jobMissing(id, e) {
+  const gone = /找不到這個工作/.test(e.message);
+  if (gone && lastJob === id) { lastJob = ""; localStorage.removeItem("lastJob"); }
+  setNav(gone ? "jobs" : "process");
+  $("#top-status").textContent = "";
+  app.innerHTML = `<section class="page"><div class="card" style="display:flex;flex-direction:column;gap:12px;max-width:640px">
+    <h1 style="font-size:22px">${gone ? "這個專案已經不在了" : "打不開這個專案"}</h1>
+    <p class="muted" style="margin:0;line-height:1.7">${gone
+      ? "可能已經刪除，或瀏覽器記住的是舊的網址。用指令（scripts/pipeline.sh）處理的影片不會出現在網頁的專案清單裡，成品在 <code>output/</code> 資料夾。"
+      : esc(e.message)}</p>
+    <div class="row"><a class="btn primary" href="#/jobs">看所有專案</a><a class="btn" href="#/">開始新的專案</a></div>
+  </div></section>`;
+}
+
 // ── 3. 進階編輯 ──
 async function editPage(id, tab) {
   let job;
-  try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch (e) { app.innerHTML = `<section class="editor"><div class="err">${esc(e.message)}</div></section>`; return; }
+  try { job = await api(`/api/jobs/${encodeURIComponent(id)}`); } catch (e) { return jobMissing(id, e); }
   setNav("edit", id);
   $("#top-status").textContent = job.name;
   const hasSlides = job.enabled[2], hasSubs = job.enabled[4];
@@ -1136,6 +1231,7 @@ function helpPage() {
         <li>第一次使用要安裝 Ollama 並執行 <code>ollama pull qwen2.5:7b</code>。沒有 Ollama 時，有簡報就依換頁產生章節。</li></ul></div>
       <div class="card"><h2>長影片的建議</h2><ul style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
         <li>處理時間約影片長度的 0.5～2 倍；處理中可以關掉瀏覽器。</li>
+        <li>處理中右上角會顯示整體進度和預計幾點完成（瀏覽器分頁標題也會顯示百分比）；按「完成時通知我」，做完會跳出系統通知。預計時間依這台電腦之前的處理速度計算，處理過越多次越準。</li>
         <li>單一檔案上限 50 GB（可用環境變數 <code>MAX_UPLOAD_GB</code> 調整）；硬碟請預留原始檔約 5 倍空間。</li>
         <li>完整操作說明、各平台大小限制見專案裡的 <code>docs/使用說明.md</code>。</li>
         <li>先校對字幕、確認換頁，再調整剪靜音門檻，不用重新聽寫。</li>
@@ -1149,3 +1245,4 @@ function helpPage() {
 api("/api/security").then(updateSecDot).catch(() => {});
 
 route();
+watchJobs();
