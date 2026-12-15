@@ -890,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not f.is_relative_to(j.outdir.resolve()) or f.name == "job.json":
                     return self.error("不允許", 403)
                 return self.send_file(f, download="download" in parse_qs(url.query))
+            if sub.startswith("/files/"):   # 解碼後含「/」（例如 ..%2F..%2F）：只開放輸出資料夾第一層的檔案
+                return self.error("不允許", 403)
         self.error("找不到", 404)
 
     def page_png(self, j: Job, page: int):

@@ -64,7 +64,12 @@ expect_color() { # 檔案 秒 x y "R G B" 說明（每個顏色容許 ±40）
 expect_differs() { [ "$(frame_md5 "$1" "$3")" != "$(frame_md5 "$2" "$3")" ] || fail_with "$1 和 $2 在第 $3 秒的畫面相同"; }
 
 run() { # 名稱 函式
-  if (set -e; "$2") >"$LOG" 2>&1; then
+  # 不能寫成 if (set -e; …) 或 (set -e; …) || …：bash 在條件判斷裡會忽略 set -e，
+  # 測試中間的檢查失敗也不會停，只有最後一項檢查算數。先執行、再看結束碼。
+  local rc
+  (set -e; "$2") >"$LOG" 2>&1
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
     printf '  \033[32mPASS\033[0m  %s\n' "$1"; pass=$((pass + 1))
   else
     printf '  \033[31mFAIL\033[0m  %s\n' "$1"; fail=$((fail + 1)); failed+=("$1")
@@ -309,8 +314,8 @@ d=json.load(sys.stdin); d["cues"][0]["text"]="網頁校對"; print(json.dumps(d)
   wait_job
   expect_eq "$st" "done" "改字幕後重跑"
   expect_contains "output/web/$id/subtitles.srt" "網頁校對"
-  curl -s "$B/api/jobs/$id" | jq_ '" ".join(d["steps"])' > "$T/steps.txt"
-  expect_contains "$T/steps.txt" "reused reused reused"
+  # 前 4 步：降噪、剪靜音沒開（off），聽寫與簡報沿用（reused），不重新處理
+  expect_eq "$(curl -s "$B/api/jobs/$id" | jq_ '" ".join(d["steps"][:4])')" "off reused reused off" "改字幕後前面的步驟"
   # 修改換頁 → 從第 3 步重跑
   curl -s "${H[@]}" -X PUT "$B/api/jobs/$id/slides" -d '{"rows":[{"time":0,"page":"1"},{"time":5,"page":"3"}]}' >/dev/null
   curl -s "${H[@]}" -X POST "$B/api/jobs/$id/rerun" -d '{"from":3}' >/dev/null
